@@ -4,51 +4,156 @@ import SwiftUI
 struct WorkspaceView: View {
     @Environment(AppModel.self) private var model
 
+    @Binding var panelVisible: Bool
+    let barHeight: CGFloat
+    @State private var changes: SessionRecord?
+
+    private var focused: SessionRecord? { model.focusedSessionID.flatMap(model.record) }
+
     var body: some View {
         VStack(spacing: 0) {
-            TabBar()
+            toolbar
             Divider()
-            Group {
-                if let id = model.state.expandedSessionID, let record = model.record(id) {
-                    HStack(spacing: 8) {
-                        SessionCard(record: record, expanded: true)
-                            .padding(8)
-                        if model.isDraggingTask {
-                            NewSessionTile()
-                                .frame(width: 110)
-                                .padding([.trailing, .vertical], 8)
-                        }
-                    }
+            SetupBanner()
+            DecisionInboxBar()
+            PaneArea(tabID: model.selectedTabID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            WorkspaceFooter(record: focused)
+        }
+        .background(ArtelTheme.workspace)
+        .sheet(item: $changes) { record in
+            let task = model.task(for: record)
+            VStack(spacing: 0) {
+                HStack {
+                    Text(task.map { "\($0.taskID) · \($0.title)" } ?? record.name)
+                        .font(.headline).lineLimit(1)
+                    Spacer()
+                    Button("Done") { changes = nil }.keyboardShortcut(.cancelAction)
+                }
+                .padding(14)
+                Divider()
+                if let task {
+                    TaskDiffView(task: task)
                 } else {
-                    SessionGrid(sessions: model.sessions(inTab: model.selectedTabID))
+                    TaskDiffView(projectID: record.projectID, directory: record.cwd)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .underPageBackgroundColor))
+            .frame(width: 800, height: 520)
         }
+    }
+
+    private var toolbar: some View {
+        let project = focused.flatMap { model.project($0.projectID) } ?? model.currentProject
+        let panel = model.selectedTab?.terminalPanel
+        let expanded = model.state.expandedSessionID
+        let shown = panel?.hidden == false && (expanded == nil || expanded == panel?.sessionID)
+        return HStack(spacing: 6) {
+            if !panelVisible {
+                SidebarToggle(visible: $panelVisible).padding(.leading, trafficLightsWidth)
+            }
+            if let project {
+                Menu {
+                    ProjectMenu(project: project)
+                } label: {
+                    Text(project.name).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(ArtelTheme.muted)
+                        .frame(maxWidth: 150, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+                .fixedSize()
+                .help(project.path)
+                Image(systemName: "chevron.right").font(.system(size: 9)).foregroundStyle(.tertiary)
+            }
+            TabBar()
+            DecisionInboxButton()
+            Button { model.toggleTerminalPanel() } label: {
+                Label("Quick Terminal", systemImage: "terminal")
+                    .foregroundStyle(shown ? ArtelTheme.accent : .secondary)
+            }
+            .buttonStyle(IconButtonStyle(size: 28, on: shown))
+            .disabled(panel == nil && !model.canOpenTerminal)
+            .help(shown ? "Hide quick terminal (⇧⌘J)" : "Show quick terminal (⇧⌘J)")
+            .accessibilityAddTraits(shown ? .isSelected : [])
+            if let focused, project.map(model.isGitRepository) == true, model.git != nil {
+                Button { changes = focused } label: {
+                    Label("View Changes", systemImage: "rectangle.split.2x1")
+                }
+                .buttonStyle(IconButtonStyle(size: 28))
+                .help("View changes for \(focused.name)")
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: barHeight)
+        .background(WindowDragArea())
     }
 }
 
-/// Workspace tabs. A tab is a button (selects), double click or the context menu renames it,
-/// the close button appears on hover or on the selected tab, and never on the last one.
+private struct WorkspaceFooter: View {
+    @Environment(AppModel.self) private var model
+    let record: SessionRecord?
+
+    var body: some View {
+        HStack(spacing: 9) {
+            if let record {
+                if let branch = model.task(for: record)?.branch, !branch.isEmpty {
+                    Label(branch, systemImage: "arrow.triangle.branch")
+                } else {
+                    Label((record.cwd as NSString).abbreviatingWithTildeInPath, systemImage: "folder")
+                        .truncationMode(.middle).help(record.cwd)
+                }
+            }
+            Spacer(minLength: 4)
+            if model.isBootstrapping {
+                ProgressView().controlSize(.mini)
+                Text("Preparing environment…")
+            } else if let record {
+                if record.isTerminal {
+                    Text(model.state.settings.terminalProfile(for: record).name)
+                } else {
+                    Text(model.agent(for: record).displayName)
+                    if let usage = model.contextUsage[record.id] {
+                        Text("·")
+                        ContextMeterBadge(usage: usage, modelName: record.model)
+                    }
+                }
+                Text("·")
+            }
+            Text("Local Mac")
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(ArtelTheme.muted)
+        .lineLimit(1)
+        .padding(.horizontal, 14)
+        .frame(height: 28)
+        .background(ArtelTheme.paneHeader)
+    }
+}
+
 struct TabBar: View {
     @Environment(AppModel.self) private var model
     @State private var renaming: UUID?
     @State private var draft = ""
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(model.state.tabs) { tab in
-                    TabButton(tab: tab, renaming: $renaming, draft: $draft)
+        HStack(spacing: 2) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(model.state.tabs) { tab in
+                            TabButton(tab: tab, renaming: $renaming, draft: $draft)
+                        }
+                    }
                 }
-                Button { model.addTab() } label: { Label("New Tab", systemImage: "plus").labelStyle(.iconOnly) }
-                    .buttonStyle(.borderless)
-                    .help("New tab (⌥⌘T)")
-                    .padding(.horizontal, 6)
+                .frame(height: 30)
+                .onChange(of: model.selectedTabID, initial: true) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            Button { model.addTab() } label: { Label("New Tab", systemImage: "plus") }
+                .buttonStyle(IconButtonStyle())
+                .help("New tab (⌥⌘T)")
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Workspace tabs")
@@ -66,7 +171,7 @@ private struct TabButton: View {
     var body: some View {
         let selected = tab.id == model.selectedTabID
         let sessions = model.sessions(inTab: tab.id)
-        let waiting = sessions.filter { model.status($0.id).activity.needsAttention }.count
+        let waiting = sessions.filter { model.attentionSessionIDs.contains($0.id) }.count
         let closable = model.state.tabs.count > 1
         HStack(spacing: 6) {
             if renaming == tab.id {
@@ -81,15 +186,13 @@ private struct TabButton: View {
                 Button { model.selectTab(tab.id) } label: {
                     HStack(spacing: 6) {
                         Text(tab.title)
-                        Text("\(sessions.count)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                        if waiting > 0 {
-                            Label("\(waiting)", systemImage: SessionActivity.waitingInput.symbol)
-                                .labelStyle(.titleAndIcon)
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.orange))
-                                .foregroundStyle(.white)
+                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? .primary : .secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: 172)
+                            .help(tab.title)
+                        if !selected && waiting > 0 {
+                            Circle().fill(ArtelTheme.amber).frame(width: 5, height: 5)
                         }
                     }
                     .contentShape(Rectangle())
@@ -110,15 +213,15 @@ private struct TabButton: View {
                 .help("Close tab")
                 .focusable(false)
                 .opacity(hovering || selected ? 1 : 0)
+                .allowsHitTesting(hovering || selected)
                 .accessibilityHidden(!(hovering || selected))
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
-            .fill(selected ? Color.accentColor.opacity(0.2) : hovering ? Color.secondary.opacity(0.1) : Color.clear))
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(RoundedRectangle(cornerRadius: 6)
+            .fill(selected && closable ? ArtelTheme.selection : hovering ? ArtelTheme.hover : .clear))
         .onHover { hovering = $0 }
-        // Drop a session card's header here to move it to this tab.
         .dropDestination(for: String.self) { ids, _ in
             guard let id = ids.first, model.record(id) != nil else { return false }
             model.move(session: id, toTab: tab.id)
@@ -142,156 +245,177 @@ private struct TabButton: View {
     }
 }
 
-struct SessionGrid: View {
+struct PaneArea: View {
+    private struct ActiveSplitDrag {
+        var tabID: UUID
+        var path: [Int]
+        var ratio: Double
+    }
+
     @Environment(AppModel.self) private var model
-    let sessions: [SessionRecord]
+    let tabID: UUID?
     private let plusWidth = 110.0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var activeSplitDrag: ActiveSplitDrag?
 
     var body: some View {
-        GeometryReader { geo in
-            let spacing = GridLayout.spacing
-            let height = geo.size.height - spacing * 2
-            if sessions.isEmpty {
-                if model.isDraggingTask {
-                    NewSessionTile().padding(spacing)
-                } else {
-                    ContentUnavailableView("No Sessions", systemImage: "rectangle.on.rectangle",
-                                           description: Text("Create a session with “New Session” in the Agent Sessions panel or drag a task here."))
-                }
-            } else {
-                let reserved = model.isDraggingTask ? plusWidth + spacing * 3 : spacing * 2
-                let available = geo.size.width - reserved - scrollerWidth
-                let spans = sessions.map { GridSpan(columns: $0.columnSpan, rows: $0.rowSpan) }
-                let layout = GridLayout.compute(spans: spans, width: available, height: height)
-                HStack(alignment: .top, spacing: spacing) {
-                    ScrollViewReader { proxy in
-                        ScrollView(.vertical) {
-                            ZStack(alignment: .topLeading) {
-                                ForEach(layout.placements, id: \.index) { placement in
-                                    ResizableSessionCard(record: sessions[placement.index], layout: layout, placement: placement)
-                                }
+        let gap = AppModel.paneGap
+        let baseTree = model.layout(ofTab: tabID)
+        let effectiveTabID = tabID ?? model.selectedTabID
+        let tree: PaneLayout? = {
+            guard let baseTree else { return nil }
+            if let drag = activeSplitDrag, drag.tabID == effectiveTabID {
+                return baseTree.settingRatio(drag.ratio, at: drag.path)
+            }
+            return baseTree
+        }()
+        let expanded = model.state.expandedSessionID.flatMap { tree?.contains($0) == true ? $0 : nil }
+        HStack(spacing: gap) {
+            if let layout = expanded.map(PaneLayout.pane) ?? tree {
+                GeometryReader { geo in
+                    let rect = PaneRect(x: 0, y: 0, width: geo.size.width, height: geo.size.height)
+                    let frames = layout.frames(in: rect, gap: gap)
+                    ZStack(alignment: .topLeading) {
+                        ForEach(layout.paneIDs, id: \.self) { id in
+                            if let record = model.record(id), let frame = frames[id] {
+                                SessionCard(record: record, expanded: expanded == id, multiplePanes: layout.isSplit)
+                                    .frame(width: frame.width, height: frame.height)
+                                    .offset(x: frame.x, y: frame.y)
                             }
-                            .frame(width: available, height: max(height, layout.contentHeight), alignment: .topLeading)
-                            .padding([.leading, .vertical], spacing)
                         }
-                        .onChange(of: model.focusedSessionID) { _, id in
-                            guard let id, sessions.contains(where: { $0.id == id }) else { return }
-                            if reduceMotion { proxy.scrollTo(id) } else { withAnimation { proxy.scrollTo(id) } }
+                        ForEach(layout.dividers(in: rect, gap: gap), id: \.path) { divider in
+                            SplitHandle(
+                                divider: divider,
+                                tabID: effectiveTabID,
+                                onDragChanged: { ratio in
+                                    guard let id = effectiveTabID else { return }
+                                    activeSplitDrag = ActiveSplitDrag(tabID: id, path: divider.path, ratio: ratio)
+                                },
+                                onDragEnded: { finalRatio in
+                                    defer { activeSplitDrag = nil }
+                                    guard let id = effectiveTabID else { return }
+                                    model.setSplitRatio(finalRatio, at: divider.path, inTab: id)
+                                },
+                                onDragCancelled: {
+                                    if activeSplitDrag?.path == divider.path {
+                                        activeSplitDrag = nil
+                                    }
+                                }
+                            )
                         }
                     }
-                    if model.isDraggingTask {
-                        NewSessionTile()
-                            .frame(width: plusWidth, height: height)
-                            .padding([.trailing, .vertical], spacing)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .coordinateSpace(.named(SplitHandle.space))
+                    .onChange(of: geo.size, initial: true) { _, size in model.workspaceSize = size }
+                }
+            } else if !model.isDraggingTask {
+                EmptyWorkspace()
+            }
+            if model.isDraggingTask {
+                NewSessionTile()
+                    .frame(width: tree == nil ? nil : plusWidth)
+            }
+        }
+        .background(ArtelTheme.workspace)
+        .onChange(of: tabID) { _, _ in activeSplitDrag = nil }
+    }
+}
+
+private struct EmptyWorkspace: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let hidden = model.selectedTab?.terminalPanel?.hidden == true
+        let noProjects = model.state.projects.isEmpty
+        VStack(spacing: 16) {
+            Image(systemName: noProjects ? "folder.badge.plus" : "rectangle.split.2x1")
+                .font(.system(size: 30, weight: .light)).foregroundStyle(ArtelTheme.muted)
+            if noProjects {
+                Text("Add a project to get started").font(.title3.weight(.semibold))
+                Button("Choose Folder…") { ProjectPicker.present(model) }
+            } else {
+                Text(hidden ? "Quick terminal hidden" : "Start a session or drop a task here")
+                    .font(.title3.weight(.semibold))
+                HStack(spacing: 10) {
+                    Button("New Session…") {
+                        model.newSessionRequest = NewSessionRequest(projectID: model.currentProject?.id ?? model.focusedProjectID)
                     }
+                    .disabled(!model.isReady)
+                    Button(hidden ? "Show Terminal" : "New Terminal") {
+                        if hidden { model.toggleTerminalPanel() }
+                        else { model.splitWithTerminal(nil) }
+                    }
+                    .disabled(!hidden && !model.canOpenTerminal)
                 }
             }
         }
-    }
-
-    /// Room for a legacy (always visible) scroller so cards don't get clipped.
-    private var scrollerWidth: Double {
-        NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        .buttonStyle(OutlineButtonStyle())
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .modifier(FolderDropModifier())
     }
 }
 
-private struct ResizableSessionCard: View {
+private struct SplitHandle: View {
+    static let space = "panes"
     @Environment(AppModel.self) private var model
-    let record: SessionRecord
-    let layout: ArtelCore.GridLayout
-    let placement: GridPlacement
-    @State private var dragStart: GridSpan?
-
-    var body: some View {
-        SessionCard(record: record, expanded: false)
-            .frame(width: layout.width(for: placement), height: layout.height(for: placement))
-            .offset(x: layout.x(for: placement), y: layout.y(for: placement))
-            .id(record.id)
-            .overlay(alignment: .trailing) {
-                SessionResizeHandle(cursor: .resizeLeftRight, help: "Resize width") {
-                    resize($0, horizontally: true, vertically: false)
-                } onEnded: {
-                    dragStart = nil
-                }
-                .frame(width: 14)
-            }
-            .overlay(alignment: .bottom) {
-                SessionResizeHandle(cursor: .resizeUpDown, help: "Resize height") {
-                    resize($0, horizontally: false, vertically: true)
-                } onEnded: {
-                    dragStart = nil
-                }
-                .frame(height: 14)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                SessionResizeHandle(cursor: .frameResize(position: .bottomRight, directions: .all), help: "Resize",
-                                    glyph: true) {
-                    resize($0, horizontally: true, vertically: true)
-                } onEnded: {
-                    dragStart = nil
-                }
-                .frame(width: 18, height: 18)
-            }
-    }
-
-    private func resize(_ translation: CGSize, horizontally: Bool, vertically: Bool) {
-        let start = dragStart ?? GridSpan(columns: record.columnSpan, rows: record.rowSpan)
-        if dragStart == nil { dragStart = start }
-        let columnDelta = horizontally ? Int((translation.width / (layout.cardWidth + GridLayout.spacing)).rounded()) : 0
-        let rowDelta = vertically ? Int((translation.height / (layout.cardHeight + GridLayout.spacing)).rounded()) : 0
-        model.resize(session: record.id,
-                     columnSpan: min(layout.columns, max(1, start.columns + columnDelta)),
-                     rowSpan: max(1, start.rows + rowDelta))
-    }
-}
-
-private struct SessionResizeHandle: View {
-    let cursor: NSCursor
-    let help: String
-    var glyph = false
-    let onChanged: (CGSize) -> Void
-    let onEnded: () -> Void
+    let divider: PaneDivider
+    let tabID: UUID?
+    let onDragChanged: (Double) -> Void
+    let onDragEnded: (Double) -> Void
+    let onDragCancelled: () -> Void
     @State private var hovering = false
-
-    init(cursor: NSCursor, help: String, glyph: Bool = false,
-         onChanged: @escaping (CGSize) -> Void, onEnded: @escaping () -> Void) {
-        self.cursor = cursor
-        self.help = help
-        self.glyph = glyph
-        self.onChanged = onChanged
-        self.onEnded = onEnded
-    }
+    @State private var dragging = false
 
     var body: some View {
+        let r = divider.rect
+        let horizontal = divider.axis == .horizontal
+        let slop = 3.0
         Rectangle()
-            .fill(hovering && !glyph ? Color.accentColor.opacity(0.3) : Color.clear)
-            .overlay(alignment: .bottomTrailing) {
-                if glyph && hovering {
-                    Image(systemName: "arrow.down.right")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(3)
-                }
-            }
+            .fill(hovering || dragging ? ArtelTheme.accent : ArtelTheme.hairlineStrong)
+            .frame(width: horizontal ? 1 : nil, height: horizontal ? nil : 1)
+            .frame(width: horizontal ? r.width + slop * 2 : r.width, height: horizontal ? r.height : r.height + slop * 2)
             .contentShape(Rectangle())
+            .offset(x: horizontal ? r.x - slop : r.x, y: horizontal ? r.y : r.y - slop)
             .onHover { inside in
+                guard hovering != inside else { return }
                 hovering = inside
-                if inside { cursor.set() } else { NSCursor.arrow.set() }
+                let cursor: NSCursor = horizontal ? .resizeLeftRight : .resizeUpDown
+                if inside { cursor.push() } else { NSCursor.pop() }
             }
             .onDisappear {
-                if hovering { NSCursor.arrow.set() }
+                if hovering {
+                    hovering = false
+                    NSCursor.pop()
+                }
+                if dragging {
+                    dragging = false
+                    onDragCancelled()
+                }
             }
-            .gesture(
-                DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                    .onChanged { onChanged($0.translation) }
-                    .onEnded { _ in onEnded() }
-            )
-            .help(help)
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .named(Self.space))
+                .onChanged { value in
+                    dragging = true
+                    let position = horizontal ? value.location.x : value.location.y
+                    let ratio = PaneLayout.ratio(for: position, in: divider.container, axis: divider.axis,
+                                                 gap: AppModel.paneGap, minimum: horizontal ? 220 : 120)
+                    onDragChanged(ratio)
+                }
+                .onEnded { value in
+                    dragging = false
+                    let position = horizontal ? value.location.x : value.location.y
+                    let ratio = PaneLayout.ratio(for: position, in: divider.container, axis: divider.axis,
+                                                 gap: AppModel.paneGap, minimum: horizontal ? 220 : 120)
+                    onDragEnded(ratio)
+                })
+            .onTapGesture(count: 2) {
+                guard let tabID = tabID ?? model.selectedTabID else { return }
+                onDragCancelled()
+                model.setSplitRatio(0.5, at: divider.path, inTab: tabID)
+            }
+            .help("Drag to resize; double-click to split evenly")
+            .accessibilityHidden(true)
     }
 }
 
-/// Drop target shown only while a task is being dragged.
 struct NewSessionTile: View {
     @Environment(AppModel.self) private var model
     @State private var hovering = false
@@ -311,7 +435,6 @@ struct NewSessionTile: View {
             .foregroundStyle(hovering || targeted ? .primary : .secondary)
             .padding(8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // A floating drop target, not content: glass, tinted while a task hovers over it.
             .glassEffect(targeted ? .regular.tint(Color.accentColor.opacity(0.35)).interactive() : .regular.interactive(),
                          in: .rect(cornerRadius: 14))
             .overlay {

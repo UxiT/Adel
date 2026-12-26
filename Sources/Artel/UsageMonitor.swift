@@ -2,7 +2,6 @@ import ArtelCore
 import AppKit
 import Observation
 
-/// Polls subscription limits using the coding agents' existing logins (read-only).
 @MainActor
 @Observable
 final class UsageMonitor {
@@ -25,39 +24,43 @@ final class UsageMonitor {
         var status = Status.idle
         var updatedAt: Date?
 
-        /// The windows shown in the compact status-bar segment.
         var headline: [LimitWindow] {
             windows.filter { $0.id == "session" || $0.id == "weekly" }
         }
     }
 
-    static let agentIDs = [ClaudeCodeAgent.id, KimiCodeAgent.id]
+    static let agentIDs = LimitSettings.agentIDs
+    private static let codexMinimumAutoPollInterval: TimeInterval = 300
 
     private(set) var states: [String: ProviderState] = [
         ClaudeCodeAgent.id: ProviderState(id: ClaudeCodeAgent.id, title: "Claude", compactTitle: "Claude",
                                           systemImage: "sparkles"),
         KimiCodeAgent.id: ProviderState(id: KimiCodeAgent.id, title: "Kimi", compactTitle: "Kimi",
                                         systemImage: "moon.stars"),
+        CodexAgent.id: ProviderState(id: CodexAgent.id, title: "Codex", compactTitle: "Codex",
+                                     systemImage: "chevron.left.forwardslash.chevron.right"),
     ]
 
     var settings = LimitSettings()
-    /// Agents enabled in the app settings; limits of disabled agents are neither fetched nor shown.
     var enabledAgents: Set<String> = Set(UsageMonitor.agentIDs)
-    var environment: [String: String] = [:]
-    var onAlert: ((String, LimitWindow) -> Void)?
+    @ObservationIgnored var environment: [String: String] = [:]
+    @ObservationIgnored var codexCLI: (path: String, environment: [String: String])?
+    @ObservationIgnored var onAlert: ((String, LimitWindow) -> Void)?
 
-    private var loops: [String: Task<Void, Never>] = [:]
-    private var failures: [String: Int] = [:]
-    private var retryAfter: [String: TimeInterval] = [:]
-    private var claudeCredentials: ClaudeCredentials?
-    private var kimiCredentials: KimiCredentials?
-    private var kimiConfiguration: KimiConfiguration?
-    private var planFetchedAt: Date?
-    private var alerted: Set<String> = []
-    /// Missing logins are retried only by an explicit refresh or when the agent is shown again.
-    private var credentialsUnavailable: Set<String> = []
+    @ObservationIgnored private var loops: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var failures: [String: Int] = [:]
+    @ObservationIgnored private var retryAfter: [String: TimeInterval] = [:]
+    @ObservationIgnored private var claudeCredentials: ClaudeCredentials?
+    @ObservationIgnored private var kimiCredentials: KimiCredentials?
+    @ObservationIgnored private var kimiConfiguration: KimiConfiguration?
+    @ObservationIgnored private var refreshingCodexPath: String?
+    @ObservationIgnored private var planFetchedAt: Date?
+    @ObservationIgnored private var alerted: Set<String> = []
+    @ObservationIgnored private var credentialsUnavailable: Set<String> = []
+    @ObservationIgnored private var lastCodexRefreshAt: Date?
+    @ObservationIgnored private var codexSkippedWhileInactive = false
+    @ObservationIgnored private var activationObserver: Any?
 
-    /// Agents whose limits can be shown at all (enabled in the app settings).
     var availableAgentIDs: [String] { Self.agentIDs.filter { enabledAgents.contains($0) } }
 
     func isShown(_ agentID: String) -> Bool {
@@ -75,6 +78,12 @@ final class UsageMonitor {
     func start() {
         loops.values.forEach { $0.cancel() }
         loops.removeAll()
+        if settings.enabled && isShown(CodexAgent.id) {
+            installActivationObserver()
+        } else {
+            removeActivationObserver()
+            codexSkippedWhileInactive = false
+        }
         for id in Self.agentIDs {
             guard settings.enabled, isShown(id) else {
                 states[id]?.status = .idle
@@ -96,36 +105,127 @@ final class UsageMonitor {
     func stop() {
         loops.values.forEach { $0.cancel() }
         loops.removeAll()
+        removeActivationObserver()
+        codexSkippedWhileInactive = false
     }
 
-    func refreshNow() {
-        for id in Self.agentIDs where settings.enabled && isShown(id) {
+    func refreshNow(_ agentID: String? = nil) {
+        for id in Self.agentIDs where settings.enabled && isShown(id) && (agentID == nil || agentID == id) {
             credentialsUnavailable.remove(id)
+            if id == CodexAgent.id { codexSkippedWhileInactive = false }
             Task { await refresh(id) }
+        }
+    }
+
+    private func autoPollInterval(for agentID: String) -> TimeInterval {
+        let configured = TimeInterval(max(1, settings.intervalMinutes) * 60)
+        if agentID == CodexAgent.id {
+            return max(Self.codexMinimumAutoPollInterval, configured)
+        }
+        return configured
+    }
+
+    private func installActivationObserver() {
+        guard activationObserver == nil else { return }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleApplicationDidBecomeActive()
+            }
+        }
+    }
+
+    private func removeActivationObserver() {
+        if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            activationObserver = nil
+        }
+    }
+
+    private func handleApplicationDidBecomeActive() {
+        guard settings.enabled, isShown(CodexAgent.id),
+              !credentialsUnavailable.contains(CodexAgent.id) else { return }
+        let minInterval = autoPollInterval(for: CodexAgent.id)
+        let elapsed = lastCodexRefreshAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        guard codexSkippedWhileInactive || elapsed >= minInterval else { return }
+        codexSkippedWhileInactive = false
+        Task { [weak self] in
+            await self?.refresh(CodexAgent.id)
         }
     }
 
     private func poll(_ agentID: String) async {
         while !Task.isCancelled {
+            if agentID == CodexAgent.id {
+                let isActive = NSApp?.isActive ?? true
+                if !isActive {
+                    codexSkippedWhileInactive = true
+                    try? await Task.sleep(for: .seconds(autoPollInterval(for: agentID)))
+                    continue
+                }
+                if let last = lastCodexRefreshAt, (failures[agentID] ?? 0) == 0 {
+                    let remaining = autoPollInterval(for: agentID) - Date().timeIntervalSince(last)
+                    if remaining > 5 {
+                        try? await Task.sleep(for: .seconds(remaining))
+                        continue
+                    }
+                }
+                codexSkippedWhileInactive = false
+            }
             await refresh(agentID)
-            let failures = failures[agentID] ?? 0
-            let wait = failures > 0
-                ? Backoff.delay(failures: failures, retryAfter: retryAfter[agentID])
-                : TimeInterval(max(1, settings.intervalMinutes) * 60)
+            let failCount = failures[agentID] ?? 0
+            let wait = failCount > 0
+                ? Backoff.delay(failures: failCount, retryAfter: retryAfter[agentID])
+                : autoPollInterval(for: agentID)
             try? await Task.sleep(for: .seconds(wait))
         }
     }
 
     private func refresh(_ agentID: String) async {
         guard settings.enabled, isShown(agentID) else { return }
-        if credentialsUnavailable.contains(agentID),
-           (agentID == ClaudeCodeAgent.id ? claudeCredentials == nil : kimiCredentials == nil) { return }
+        guard !credentialsUnavailable.contains(agentID) else { return }
         if state(for: agentID).status != .ok { states[agentID]?.status = .loading }
         switch agentID {
-        case KimiCodeAgent.id:
-            await refreshKimi()
-        default:
-            await refreshClaude()
+        case ClaudeCodeAgent.id: await refreshClaude()
+        case KimiCodeAgent.id: await refreshKimi()
+        case CodexAgent.id: await refreshCodex()
+        default: break
+        }
+    }
+
+    private func refreshCodex() async {
+        let id = CodexAgent.id
+        guard let cli = codexCLI else {
+            states[id]?.status = .error("Codex CLI not found")
+            return
+        }
+        guard refreshingCodexPath != cli.path else { return }
+        refreshingCodexPath = cli.path
+        lastCodexRefreshAt = Date()
+        codexSkippedWhileInactive = false
+        defer { if refreshingCodexPath == cli.path { refreshingCodexPath = nil } }
+        let result = await Task.detached(priority: .utility) {
+            try CodexUsage.read(executable: cli.path, environment: cli.environment)
+        }.result
+        guard settings.enabled, isShown(id), cli.path == codexCLI?.path else { return }
+        switch result {
+        case .success(let usage):
+            states[id]?.windows = usage.windows
+            states[id]?.plan = usage.plan
+            recordSuccess(id)
+        case .failure(CodexUsage.Failure.signInRequired):
+            states[id]?.windows = []
+            states[id]?.plan = nil
+            states[id]?.updatedAt = nil
+            states[id]?.status = .noCredentials
+            credentialsUnavailable.insert(id)
+        case .failure(CodexUsage.Failure.timedOut):
+            recordFailure(id, message: "Codex CLI timed out", retryAfter: nil)
+        case .failure:
+            recordFailure(id, message: "Codex CLI couldn't read the account limits", retryAfter: nil)
         }
     }
 
@@ -139,7 +239,6 @@ final class UsageMonitor {
         }
         var result = await fetch(ClaudeUsage.request(ClaudeUsage.usageURL, token: creds.accessToken))
         if case .unauthorized = result {
-            // Claude Code may have refreshed its token since we read it.
             if let fresh = await readClaudeCredentials(), fresh.accessToken != creds.accessToken {
                 creds = fresh
                 claudeCredentials = fresh
@@ -220,7 +319,6 @@ final class UsageMonitor {
     }
 
     private func recordFailure(_ agentID: String, message: String, retryAfter: TimeInterval?) {
-        // Keep the last known numbers on screen.
         states[agentID]?.status = .error(message)
         failures[agentID] = (failures[agentID] ?? 0) + 1
         self.retryAfter[agentID] = retryAfter

@@ -1,7 +1,4 @@
 #!/bin/zsh
-# Fetches the JavaScript libraries of the markdown preview (Resources/DocsRenderer) from the npm registry:
-# pinned versions, checked by sha256. Output: build/vendor/docs-web/ and their licenses in build/vendor/licenses/
-# (cached; delete build/vendor/docs-web to fetch again). All of them are MIT or BSD — GPL-3.0 compatible.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,7 +7,6 @@ LICENSES=build/vendor/licenses
 STAMP=$OUT/.complete-3
 [[ -f $STAMP ]] && { echo "docs-web already fetched: $OUT"; exit 0; }
 
-# name | tarball path on registry.npmjs.org | sha256
 PACKAGES=(
   "markdown-it|markdown-it/-/markdown-it-15.0.3.tgz|98a7453983ab0e268c17dbd5260bf7190ba46b4cca912327fc1c1a2578e4b56d"
   "markdown-it-container|markdown-it-container/-/markdown-it-container-4.0.0.tgz|d5bd78dd73d50aeedc5855bd33311a20716cf6a215d7bb7d862c337d011e58d0"

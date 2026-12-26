@@ -5,46 +5,89 @@ struct SessionCard: View {
     @Environment(AppModel.self) private var model
     let record: SessionRecord
     let expanded: Bool
+    let multiplePanes: Bool
     @State private var dropTargeted = false
     @State private var hovering = false
-    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var bellFlashing = false
+    @State private var bellTask: Task<Void, Never>?
+    @State private var configBackground: NSColor?
 
     var body: some View {
-        let status = model.status(record.id)
+        let status = record.isTerminal ? SessionStatus(activity: .idle) : model.status(record.id)
         let focused = model.focusedSessionID == record.id
-        VStack(spacing: 0) {
-            header(status)
-            if status.activity == .starting {
-                // Re-evaluated over time: the hint appears only if the agent stays silent.
-                TimelineView(.periodic(from: .now, by: 2)) { ctx in
-                    if let line = messageLine(status, now: ctx.date) {
-                        MessageLine(text: line, activity: status.activity)
+        let panel = record.isTerminal && model.isPanel(record)
+        let shouldDim = model.state.settings.terminalDimInactivePanes
+            && multiplePanes && !focused && !status.activity.needsAttention && !expanded
+        let searchState = model.terminalSearch[record.id]
+        let background = status.activity == .exited ? ArtelTheme.workspace
+            : Color(nsColor: GhosttyConfigResolver.backgroundColor(
+                for: record, settings: model.state.settings, liveColor: configBackground
+            ))
+        GeometryReader { proxy in
+            let size = proxy.size
+            let roomy = size.width >= 460 && size.height >= 360
+            let insets = terminalInsets(size, roomy: roomy)
+            if size.width < 110 || size.height < 50 {
+                collapsedPane(status, size: size)
+            } else {
+                VStack(spacing: 0) {
+                    header(status, width: size.width, panel: panel, focused: focused)
+                    ZStack {
+                        if status.activity == .exited {
+                            ExitedOverlay(record: record)
+                        } else {
+                            TerminalHost(record: record, epoch: model.terminalEpoch[record.id, default: 0],
+                                         configBackground: $configBackground)
+                                .padding(insets)
+                            background
+                                .opacity(shouldDim ? 0.16 : 0)
+                                .allowsHitTesting(false)
+                                .animation(.easeOut(duration: 0.15), value: shouldDim)
+                        }
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    if !record.isTerminal && size.height >= 65 {
+                        Group {
+                            if status.activity.needsAttention {
+                                let badge = size.width < 240 || size.height < 190
+                                ApprovalCard(record: record, presentation: badge ? .badge : (roomy ? .inset : .compact))
+                            } else if size.width >= 180 && size.height >= 90 {
+                                statusContent(status, roomy: roomy)
+                            }
+                        }
+                        .padding(.horizontal, roomy ? 30 : 0)
+                        .padding(.bottom, roomy ? 20 : 0)
+                    }
+                    if let searchState, searchState.isOpen {
+                        TerminalFindBar(sessionID: record.id, state: searchState)
                     }
                 }
-            } else if let line = messageLine(status, now: Date()) {
-                MessageLine(text: line, activity: status.activity)
+                .frame(width: size.width, height: size.height, alignment: .topLeading)
             }
-            ZStack {
-                if status.activity == .exited {
-                    ExitedOverlay(record: record)
-                } else {
-                    TerminalHost(record: record, epoch: model.terminalEpoch[record.id, default: 0])
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(nsColor: NSColor(calibratedWhite: 0.09, alpha: 1)))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(borderColor(status, focused: focused), lineWidth: status.activity.needsAttention || focused ? 2 : 1)
-        )
-        .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
-        .onHover { hovering = $0 }
+        .background(background)
+        .clipped()
         .overlay {
-            if dropTargeted { DropHint(accepts: AppModel.canReceiveTask(status.activity)) }
+            if bellFlashing {
+                Rectangle().strokeBorder(ArtelTheme.accent, lineWidth: 2).allowsHitTesting(false)
+            }
         }
-        // Drop a task here to run it in this session (only when nothing is running).
+        .onChange(of: model.terminalBellPulse[record.id]) { _, pulse in
+            guard pulse != nil else { return }
+            bellTask?.cancel()
+            bellFlashing = true
+            bellTask = Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                if !Task.isCancelled { bellFlashing = false }
+            }
+        }
+        .onDisappear { bellTask?.cancel() }
+        .overlay {
+            if dropTargeted {
+                DropHint(accepts: !record.isTerminal && AppModel.canReceiveTask(status.activity),
+                         refusal: record.isTerminal ? "A terminal can't run a task. Drop onto “+” instead" : nil)
+            }
+        }
         .dropDestination(for: String.self) { items, _ in
             guard let id = items.compactMap(DragPayload.taskID(from:)).first else { return false }
             model.requestLaunch(taskID: id, intoSession: record.id)
@@ -52,79 +95,231 @@ struct SessionCard: View {
         } isTargeted: { dropTargeted = $0 }
     }
 
-    private func borderColor(_ status: SessionStatus, focused: Bool) -> Color {
-        if status.activity.needsAttention { return status.activity.color }
-        return focused ? Color.accentColor : HairlineColor.border(contrast)
+    private func terminalInsets(_ size: CGSize, roomy: Bool) -> EdgeInsets {
+        let margins: (side: CGFloat, top: CGFloat)
+        if roomy { margins = (size.width >= 900 ? 30 : 26, 22) }
+        else { margins = (17, 14) }
+        let horizontal = size.width < 340 ? 6 : margins.side
+        let vertical = size.height < 140 ? 4 : margins.top
+        return EdgeInsets(top: vertical, leading: horizontal, bottom: vertical, trailing: horizontal)
     }
 
-    /// Left: project, task id, title (gets the room). Right: status and time; expand / stop appear on hover or focus.
-    private func header(_ status: SessionStatus) -> some View {
-        let project = model.project(record.projectID)
+    private func collapsedPane(_ status: SessionStatus, size: CGSize) -> some View {
+        let name = model.task(for: record)?.title ?? record.name
+        let action = expanded ? "Collapse" : "Expand"
+        let title = "\(action) \(name)"
+        return Button { model.toggleExpanded(record.id) } label: {
+            VStack(spacing: 10) {
+                if size.height >= 72 {
+                    Image(systemName: record.isTerminal ? "terminal" : status.activity.symbol)
+                        .foregroundStyle(record.isTerminal ? ArtelTheme.muted : status.attentionColor)
+                }
+                Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .foregroundStyle(ArtelTheme.accent)
+            }
+            .font(.system(size: 13, weight: .medium))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(hovering ? ArtelTheme.surfaceSubtle : ArtelTheme.surfaceElevated)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(title)
+        .accessibilityValue(record.isTerminal ? "Terminal" : status.activity.title)
+        .help(title)
+        .contextMenu { paneMenu }
+    }
+
+    @ViewBuilder private func statusContent(_ status: SessionStatus, roomy: Bool) -> some View {
+        if status.activity == .working {
+            ThinkingStatusStrip(detail: status.detail, recentTools: status.recentTools, since: status.since,
+                                inset: roomy)
+        } else if status.activity == .starting {
+            TimelineView(.periodic(from: .now, by: 2)) { ctx in
+                if let line = messageLine(status, now: ctx.date) {
+                    MessageLine(text: line, activity: status.activity)
+                }
+            }
+        } else if let line = messageLine(status, now: Date()) {
+            MessageLine(text: line, activity: status.activity)
+        }
+    }
+
+    private func header(_ status: SessionStatus, width: CGFloat, panel: Bool, focused: Bool) -> some View {
         let task = model.task(for: record)
         let title = task?.title ?? record.name
-        let modelName = record.model.flatMap { $0.isEmpty ? nil : $0 }
-        let focused = model.focusedSessionID == record.id
-        let details = [project?.name, modelName.map { "model \($0)" }].compactMap { $0 }.joined(separator: " · ")
-        return HStack(spacing: 7) {
-            ProjectBadge(project: project, size: 15)
-            if let task {
-                Button {
-                    model.openTask(task.id)
-                } label: {
-                    Text(task.taskID).font(.caption.monospaced().bold())
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.18)))
+        let details = record.isTerminal ? record.cwd
+            : [model.project(record.projectID)?.name, model.agent(for: record).displayName, record.model]
+                .compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: width >= 460 ? 9 : 7) {
+            if record.isTerminal {
+                if width >= 180 {
+                    headerTapSurface {
+                        Image(systemName: "terminal")
+                            .foregroundStyle(focused ? ArtelTheme.accent : ArtelTheme.workspaceMuted)
+                    }
+                }
+            } else if let task, width >= 300 {
+                Button { model.openTask(task.id) } label: {
+                    Text(task.taskID).font(.system(size: 12, design: .monospaced))
+                        .truncationMode(.middle).foregroundStyle(ArtelTheme.muted)
+                        .frame(maxWidth: 84).fixedSize()
                 }
                 .buttonStyle(.plain)
-                .help("\(task.title) — \(task.status.title). Open task")
-                .accessibilityLabel("Open task \(task.taskID)")
+                .help("Open \(task.taskID) · \(task.title)")
             }
-            Text(title).font(.headline).lineLimit(1).layoutPriority(1)
-                .help([title, details].filter { !$0.isEmpty }.joined(separator: "\n"))
-            // Project and model only when there is room for them next to the title.
-            ViewThatFits(in: .horizontal) {
-                Text(details).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Color.clear.frame(width: 0, height: 0)
+            headerTapSurface {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .help("\(title)\n\(details)")
             }
-            Spacer(minLength: 6)
-            ActivityCapsule(activity: status.activity)
-            SinceText(date: status.since).font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                .lineLimit(1).fixedSize()
-            if hovering || focused || expanded {
-                CardControls(record: record, expanded: expanded)
-                    .transition(.opacity)
+            .layoutPriority(1)
+            if record.isTerminal {
+                profileMenu(width: width)
+                if width > 400 {
+                    headerTapSurface {
+                        Text((record.cwd as NSString).abbreviatingWithTildeInPath)
+                            .font(.system(size: 12)).foregroundStyle(ArtelTheme.workspaceMuted)
+                            .truncationMode(.middle).help(record.cwd)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            if width >= 210 {
+                Menu { paneMenu } label: { Label("Pane Actions", systemImage: "ellipsis") }
+                    .menuStyle(.button).menuIndicator(.hidden)
+                    .buttonStyle(IconButtonStyle(size: 22))
+                    .fixedSize()
+                    .opacity(hovering ? 1 : 0)
+                    .help("Pane actions")
+            }
+            if !record.isTerminal && width >= 180 {
+                headerTapSurface {
+                    activity(status, showTitle: width > 350)
+                }
+            }
+            Button { model.toggleExpanded(record.id) } label: {
+                Label(expanded ? "Collapse" : "Expand",
+                      systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            .help(expanded ? "Collapse (⌘↩)" : "Expand (⌘↩)")
+            .opacity(record.isTerminal && !expanded && !hovering ? 0 : 1)
+            if record.isTerminal && width >= 240 {
+                Button {
+                    if panel { model.toggleTerminalPanel() }
+                    else { model.requestStop(record) }
+                } label: { Label(panel ? "Hide Quick Terminal" : "Close Terminal", systemImage: "xmark") }
+                .font(.system(size: 10, weight: .light))
+                .help(panel ? "Hide quick terminal (⇧⌘J)" : "Close terminal (⌘.)")
             }
         }
-        .animation(.easeInOut(duration: 0.15), value: hovering || focused)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .frame(minHeight: 34)
-        .background(.bar)
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { model.toggleExpanded(record.id) }
-        .simultaneousGesture(TapGesture().onEnded { model.focus(record.id) })
-        // Drag the header onto a workspace tab to move the session there.
+        .buttonStyle(IconButtonStyle(size: 22))
+        .font(.system(size: 12))
+        .lineLimit(1)
+        .padding(.horizontal, width >= 460 ? 16 : width >= 300 ? 11 : 6)
+        .frame(maxWidth: .infinity)
+        .frame(height: record.isTerminal ? 36 : 43)
+        .background {
+            ZStack {
+                ArtelTheme.paneHeader
+                if focused && !record.isTerminal { ArtelTheme.hover }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { focusFromHeader() }
+            .simultaneousGesture(TapGesture(count: 2).onEnded { model.toggleExpanded(record.id) })
+        }
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(ArtelTheme.hairline).frame(height: 1)
+        }
+        .onHover { hovering = $0 }
         .draggable(record.id) {
-            Label(record.name, systemImage: "rectangle.on.rectangle").padding(6)
+            Label(record.name, systemImage: record.isTerminal ? "terminal" : "rectangle.on.rectangle").padding(6)
         }
-        .contextMenu { SessionMenu(record: record) }
+        .contextMenu { paneMenu }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(title), \(status.activity.title)\(details.isEmpty ? "" : ", \(details)")")
+        .accessibilityLabel(record.isTerminal ? "Terminal \(title), \(details)" : "\(title), \(status.activity.title), \(details)")
         .accessibilityAction(named: expanded ? "Collapse" : "Expand") { model.toggleExpanded(record.id) }
-        .accessibilityAction(named: "Stop Session") { model.sessionToStop = record }
+        .accessibilityAction(named: record.isTerminal ? "Close Terminal" : "Stop Session") { model.requestStop(record) }
+    }
+
+    private func headerTapSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { focusFromHeader() }
+            .simultaneousGesture(TapGesture(count: 2).onEnded { model.toggleExpanded(record.id) })
+    }
+
+    private func focusFromHeader() {
+        if model.record(record.id) != nil && model.selectedTab?.visibleLayout?.contains(record.id) == true {
+            model.focus(record.id)
+        }
+    }
+
+    private func profileMenu(width: CGFloat) -> some View {
+        let profile = model.state.settings.terminalProfile(for: record)
+        return Menu {
+            TerminalProfilePicker(record: record)
+        } label: {
+            HStack(spacing: 5) {
+                if width >= 280 {
+                    Text(profile.name).frame(maxWidth: min(150, width * 0.3)).fixedSize()
+                    Spacer(minLength: 0)
+                }
+                Image(systemName: "chevron.down").font(.system(size: 9))
+            }
+            .font(.system(size: 12))
+            .foregroundStyle(ArtelTheme.workspaceSecondary)
+            .padding(.horizontal, 7)
+            .frame(minWidth: width >= 280 ? 80 : nil)
+            .frame(height: 23)
+            .background(ArtelTheme.hover, in: RoundedRectangle(cornerRadius: 5))
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .fixedSize()
+        .help("Terminal profile: \(profile.name)")
+        .accessibilityLabel("Terminal profile")
+        .accessibilityValue(profile.name)
+    }
+
+    private func activity(_ status: SessionStatus, showTitle: Bool) -> some View {
+        let title: String = switch status.activity {
+        case .waitingPermission: "Permission"
+        case .waitingInput: "Input"
+        default: status.activity.title.capitalized
+        }
+        return HStack(spacing: 5) {
+            Image(systemName: status.activity.workspaceSymbol)
+            if showTitle { Text(title) }
+        }
+        .fixedSize()
+        .foregroundStyle(status.attentionColor)
+        .accessibilityLabel(status.activity.title)
+        .help(status.activity.title.capitalized)
+    }
+
+    @ViewBuilder private var paneMenu: some View {
+        if let task = model.task(for: record) {
+            Button("Open Task \(task.taskID)") { model.openTask(task.id) }
+        }
+        Button("Find in Terminal…") { model.openTerminalSearch(for: record.id) }
+            .disabled(!record.isTerminal && model.status(record.id).activity == .exited)
+        SessionMenu(record: record)
     }
 
     private func messageLine(_ status: SessionStatus, now: Date) -> String? {
         switch status.activity {
         case .starting:
+            let sessionAgent = model.agent(for: record)
+            guard sessionAgent.supportsHooks else { return nil }
             if now.timeIntervalSince(status.since) > 8 {
+                if (sessionAgent.baseAgentID ?? record.agentID) == CodexAgent.id {
+                    return "Check prompts in the Codex terminal. To enable session statuses and resume, approve artel-hook via /hooks."
+                }
                 return "The agent hasn't responded yet. It may be waiting for confirmation in the terminal (for example, trusting the folder)."
             }
             return nil
         case .working:
-            // The terminal right below already shows what the agent is doing.
             return nil
         default:
             return status.message
@@ -136,7 +331,6 @@ struct MessageLine: View {
     let text: String
     let activity: SessionActivity
 
-    /// One paragraph of plain text: newlines collapsed, the most common markdown markers removed.
     static func compact(_ s: String) -> String {
         var t = s.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
         t = t.split(whereSeparator: \.isNewline)
@@ -150,16 +344,19 @@ struct MessageLine: View {
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
             Image(systemName: activity.needsAttention ? activity.symbol : "text.bubble")
+                .font(.system(size: 11))
                 .foregroundStyle(activity.needsAttention ? activity.color : .secondary)
             Text(Self.compact(text))
                 .lineLimit(activity.needsAttention ? 3 : 2)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.callout)
+        .font(.system(size: 11.5))
+        .foregroundStyle(ArtelTheme.muted)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(activity.needsAttention ? activity.color.opacity(0.15) : Color.secondary.opacity(0.08))
+        .background(activity.needsAttention ? activity.color.opacity(0.10) : ArtelTheme.surfaceSubtle)
+        .overlay(alignment: .top) { Divider() }
         .help(text)
     }
 }
@@ -171,7 +368,7 @@ struct ExitedOverlay: View {
     var body: some View {
         VStack(spacing: 12) {
             Image(systemName: "stop.circle").font(.largeTitle).foregroundStyle(.secondary)
-            Text("Agent process exited").font(.headline).foregroundStyle(.white)
+            Text("Agent process exited").font(.headline)
             HStack {
                 Button("Relaunch") { model.relaunch(record) }
                     .buttonStyle(.glassProminent)
@@ -185,11 +382,12 @@ struct ExitedOverlay: View {
 
 struct DropHint: View {
     let accepts: Bool
+    var refusal: String?
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10).fill((accepts ? Color.accentColor : Color.red).opacity(0.18))
             RoundedRectangle(cornerRadius: 10).strokeBorder(accepts ? Color.accentColor : Color.red, lineWidth: 3)
-            Label(accepts ? "Launch the task in this session" : "Session is busy. Drop onto “+” instead",
+            Label(accepts ? "Launch the task in this session" : refusal ?? "Session is busy. Drop onto “+” instead",
                   systemImage: accepts ? "arrow.down.doc" : "nosign")
                 .font(.headline)
                 .padding(.horizontal, 14)
@@ -200,26 +398,96 @@ struct DropHint: View {
     }
 }
 
-/// Expand / stop for a session card: a small floating glass group, shown on hover or focus.
-private struct CardControls: View {
+struct SplitMenuItems: View {
     @Environment(AppModel.self) private var model
     let record: SessionRecord
-    let expanded: Bool
 
     var body: some View {
-        GlassEffectContainer(spacing: 4) {
-            HStack(spacing: 4) {
-                Button { model.toggleExpanded(record.id) } label: {
-                    Label(expanded ? "Collapse" : "Expand",
-                          systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                }
-                .help(expanded ? "Collapse (⌘↩)" : "Expand (⌘↩)")
-                Button { model.sessionToStop = record } label: { Label("Stop Session", systemImage: "stop.fill") }
-                    .help("Stop session (⌘.)")
+        Button("Terminal on the Right") { model.splitWithTerminal(.horizontal, nextTo: record.id) }
+        Button("Terminal Below") { model.splitWithTerminal(.vertical, nextTo: record.id) }
+        Divider()
+        Button("New Session on the Right…") { newSession(.horizontal) }
+        Button("New Session Below…") { newSession(.vertical) }
+    }
+
+    private func newSession(_ axis: SplitAxis) {
+        model.newSessionRequest = NewSessionRequest(projectID: record.projectID,
+                                                    placement: PanePlacement(axis: axis, target: record.id))
+    }
+}
+
+private struct TerminalFindBar: View {
+    @Environment(AppModel.self) private var model
+    let sessionID: String
+    let state: TerminalSearchState
+    @FocusState private var fieldFocused: Bool
+
+    private var matchSummary: String? {
+        guard !state.query.isEmpty, let total = state.total else { return nil }
+        if total == 0 { return "0/0" }
+        let idx = (state.selected ?? 0) + 1
+        return "\(idx)/\(total)"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("Find in terminal…", text: Binding(
+                get: { state.query },
+                set: { model.updateTerminalSearchQuery($0, for: sessionID) }
+            ))
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .focused($fieldFocused)
+            .onSubmit { model.navigateTerminalSearch(next: true, for: sessionID) }
+            .onKeyPress(.return, phases: .down) { press in
+                guard press.modifiers.contains(.shift) else { return .ignored }
+                model.navigateTerminalSearch(next: false, for: sessionID)
+                return .handled
             }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.glass)
-            .controlSize(.small)
+            .onExitCommand { model.closeTerminalSearch(for: sessionID) }
+
+            if let matchSummary {
+                Text(matchSummary)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            Button { model.navigateTerminalSearch(next: false, for: sessionID) } label: {
+                Image(systemName: "chevron.up")
+            }
+            .buttonStyle(.borderless)
+            .disabled(state.query.isEmpty)
+            .help("Previous match (Shift+Return)")
+
+            Button { model.navigateTerminalSearch(next: true, for: sessionID) } label: {
+                Image(systemName: "chevron.down")
+            }
+            .buttonStyle(.borderless)
+            .disabled(state.query.isEmpty)
+            .help("Next match (Return)")
+
+            Button("tmux") { model.searchTmuxHistory(for: sessionID) }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("Search full tmux history")
+
+            Button { model.closeTerminalSearch(for: sessionID) } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .help("Close search (Esc)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(ArtelTheme.surfaceElevated)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(ArtelTheme.hairline).frame(height: 1)
+        }
+        .onChange(of: state.focusTrigger, initial: true) { _, _ in
+            fieldFocused = true
         }
     }
 }

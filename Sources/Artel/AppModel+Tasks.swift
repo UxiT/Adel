@@ -3,9 +3,7 @@ import AppKit
 import SwiftUI
 
 struct TaskFilter: Equatable {
-    /// Empty = all projects.
     var projects: Set<UUID> = []
-    /// Default: everything except closed tasks.
     var statuses: Set<TaskStatus> = Set(TaskStatus.allCases.filter { !$0.isClosed })
     var search = ""
 
@@ -25,23 +23,21 @@ struct TaskFilter: Equatable {
 
 struct TaskLaunchRequest: Identifiable {
     let id = UUID()
-    var taskID: String  // ArtelTask.id
-    /// Existing session to run the task in; nil = new session.
+    var taskID: String
     var sessionID: String?
 }
 
 struct CommitRequest: Identifiable {
     let id = UUID()
     var projectID: UUID
-    var changes: [String]
+    var preview: TaskCommitPreview
     var message: String
 }
 
 enum FocusRequest: Equatable {
-    case search, docsSearch
+    case search, docsSearch, sessionSearch
 }
 
-/// Drag payloads are plain strings; tasks are prefixed to tell them from session ids.
 enum DragPayload {
     static let taskPrefix = "task:"
     static func task(_ t: ArtelTask) -> String { taskPrefix + t.id }
@@ -79,8 +75,6 @@ extension AppModel {
         }
     }
 
-    // MARK: - Loading
-
     func reloadAllTasks() {
         for p in state.projects {
             reloadTasks(of: p)
@@ -89,19 +83,85 @@ extension AppModel {
         refreshArtelDirty()
     }
 
+    func reloadAllTasksAsync() async {
+        let projects = state.projects
+        let liveIDs = liveNoTaskSessionIDs
+        let git = self.git
+        struct ProjectLoadBatch: Sendable {
+            let project: Project
+            let tasks: [ArtelTask]
+            let taskFP: [String: Date]
+            let noTasks: [ArtelTask]
+            let noTaskFP: [String: Date]
+            let isGit: Bool
+            let branch: String?
+            let isDirty: Bool
+        }
+        let batches = await Task.detached(priority: .userInitiated) { () -> [ProjectLoadBatch] in
+            projects.map { p in
+                let loadedTasks = TaskStore.load(p)
+                let tfp = TaskStore.fingerprint(p)
+                let loadedNoTasks = NoTaskStore.load(p, preserving: liveIDs)
+                let nfp = NoTaskStore.fingerprint(p, preserving: liveIDs, runCleanup: false)
+                let isGit = ProjectValidator.isGitRepository(p.url)
+                let branch = (isGit && p.baseBranch == nil) ? git?.currentBranch(p.path) : nil
+                let isDirty = (isGit && p.storeArtelInGit)
+                    ? !(git?.artelChanges(repo: p.path, taskDir: TaskStore.dirName(p)).isEmpty ?? true)
+                    : false
+                return ProjectLoadBatch(
+                    project: p, tasks: loadedTasks, taskFP: tfp,
+                    noTasks: loadedNoTasks, noTaskFP: nfp,
+                    isGit: isGit, branch: branch, isDirty: isDirty
+                )
+            }
+        }.value
+
+        let liveProjectIDs = Set(state.projects.map(\.id))
+        var nextGitRepos = gitRepoProjects.intersection(liveProjectIDs)
+        var nextDirty = artelDirty.intersection(liveProjectIDs)
+        var nextBranches = cachedBaseBranches.filter { liveProjectIDs.contains($0.key) }
+        for batch in batches where liveProjectIDs.contains(batch.project.id) {
+            applyLoadedTasks(batch.tasks, fingerprint: batch.taskFP, of: batch.project)
+            applyLoadedNoTasks(batch.noTasks, fingerprint: batch.noTaskFP, of: batch.project)
+            knownGitRepoChecks.insert(batch.project.id)
+            if git != nil { baseBranchChecked.insert(batch.project.id) }
+            if batch.isGit {
+                nextGitRepos.insert(batch.project.id)
+                if let branch = batch.branch { nextBranches[batch.project.id] = branch }
+            } else {
+                nextGitRepos.remove(batch.project.id)
+                nextBranches.removeValue(forKey: batch.project.id)
+            }
+            if batch.isDirty {
+                nextDirty.insert(batch.project.id)
+            } else {
+                nextDirty.remove(batch.project.id)
+            }
+        }
+        if gitRepoProjects != nextGitRepos { gitRepoProjects = nextGitRepos }
+        if artelDirty != nextDirty { artelDirty = nextDirty }
+        if cachedBaseBranches != nextBranches { cachedBaseBranches = nextBranches }
+        lastGitPollAt = Date()
+    }
+
     func reloadTasks(of project: Project) {
         let loaded = TaskStore.load(project)
-        taskFingerprints[project.id] = TaskStore.fingerprint(project)
-        // Keep in-memory versions with unsaved edits; the file will catch up when the save lands.
+        let fp = TaskStore.fingerprint(project)
+        applyLoadedTasks(loaded, fingerprint: fp, of: project)
+    }
+
+    func applyLoadedTasks(_ loaded: [ArtelTask], fingerprint: [String: Date], of project: Project) {
+        taskFingerprints[project.id] = fingerprint
         let pending = Set(pendingTaskSaves.keys)
         var merged = loaded.filter { !pending.contains($0.id) }
         merged += tasks.filter { $0.projectID == project.id && pending.contains($0.id) }
+        for t in loaded { taskBaselines[t.id] = t }
+        let existing = tasks.filter { $0.projectID == project.id }
+        guard existing != merged else { return }
         tasks.removeAll { $0.projectID == project.id }
         tasks.append(contentsOf: merged)
-        for t in loaded { taskBaselines[t.id] = t }
     }
 
-    /// Called from the 2 s timer: picks up task files changed by agents, the operator or git.
     func pollTasks(checkGit: Bool) {
         for p in state.projects {
             if TaskStore.fingerprint(p) != taskFingerprints[p.id] { reloadTasks(of: p) }
@@ -110,7 +170,6 @@ extension AppModel {
             }
         }
         if checkGit { refreshArtelDirty() }
-        // The open task window's history: a stat, not a parse; the timeline reloads on `historyVersion`.
         if let t = task(openedTaskID) {
             let url = t.directory.appendingPathComponent(TaskHistory.fileName)
             let m = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
@@ -122,17 +181,68 @@ extension AppModel {
     }
 
     func refreshArtelDirty() {
-        guard let git else { return }
-        // Not a repository: `git status` would report an enclosing repository, if any.
-        let projects = state.projects.filter { $0.storeArtelInGit && $0.isGitRepository }
-        Task.detached {
+        guard let git, !isRefreshingArtelDirty else { return }
+        isRefreshingArtelDirty = true
+        lastGitPollAt = Date()
+        let projects = state.projects
+        Task.detached(priority: .utility) { [weak self] in
             var dirty: Set<UUID> = []
-            for p in projects where !git.artelChanges(repo: p.path, taskDir: TaskStore.dirName(p)).isEmpty { dirty.insert(p.id) }
-            await MainActor.run { [dirty] in self.artelDirty = dirty }
+            var gitRepos: Set<UUID> = []
+            var branches: [UUID: String] = [:]
+            for p in projects {
+                guard ProjectValidator.isGitRepository(p.url) else { continue }
+                gitRepos.insert(p.id)
+                if p.baseBranch == nil, let branch = git.currentBranch(p.path) {
+                    branches[p.id] = branch
+                }
+                if p.storeArtelInGit,
+                   !git.artelChanges(repo: p.path, taskDir: TaskStore.dirName(p)).isEmpty {
+                    dirty.insert(p.id)
+                }
+            }
+            let dirtySnap = dirty
+            let gitReposSnap = gitRepos
+            let branchesSnap = branches
+            let checkedIDs = Set(projects.map(\.id))
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isRefreshingArtelDirty = false
+                self.knownGitRepoChecks.formUnion(checkedIDs)
+                self.baseBranchChecked.formUnion(checkedIDs)
+                let liveProjectIDs = Set(self.state.projects.map(\.id))
+
+                var nextGitRepos = self.gitRepoProjects.intersection(liveProjectIDs)
+                for id in checkedIDs where liveProjectIDs.contains(id) {
+                    if gitReposSnap.contains(id) { nextGitRepos.insert(id) } else { nextGitRepos.remove(id) }
+                }
+                if self.gitRepoProjects != nextGitRepos {
+                    self.gitRepoProjects = nextGitRepos
+                }
+
+                var nextDirty = self.artelDirty.intersection(liveProjectIDs)
+                for id in checkedIDs where liveProjectIDs.contains(id) {
+                    if dirtySnap.contains(id) { nextDirty.insert(id) } else { nextDirty.remove(id) }
+                }
+                if self.artelDirty != nextDirty {
+                    self.artelDirty = nextDirty
+                }
+
+                var nextBranches = self.cachedBaseBranches.filter {
+                    liveProjectIDs.contains($0.key) && nextGitRepos.contains($0.key)
+                }
+                for id in checkedIDs where liveProjectIDs.contains(id) {
+                    if let branch = branchesSnap[id] {
+                        nextBranches[id] = branch
+                    } else if !gitReposSnap.contains(id) {
+                        nextBranches.removeValue(forKey: id)
+                    }
+                }
+                if self.cachedBaseBranches != nextBranches {
+                    self.cachedBaseBranches = nextBranches
+                }
+            }
         }
     }
-
-    // MARK: - Queries
 
     func task(_ id: String?) -> ArtelTask? {
         guard let id else { return nil }
@@ -146,14 +256,11 @@ extension AppModel {
 
     var selectedTask: ArtelTask? { task(selectedTaskID) }
 
-    /// Appends to the task's history.jsonl; failures only cost a history line.
     func record(_ task: ArtelTask, _ entry: TaskHistoryEntry) {
         try? TaskHistory.append(entry, in: task.directory)
         historyVersion += 1
     }
 
-    /// ⌘F: the task list lives in the sidebar (sessions) or on the board; the projects section has neither.
-    /// ⌘F: the documentation search in the projects section, the task search elsewhere.
     func request(focus: FocusRequest) {
         if section == .projects && !showsProjectFiles {
             focusRequest = .docsSearch
@@ -163,7 +270,6 @@ extension AppModel {
         focusRequest = focus
     }
 
-    /// Opens a project document in the projects section.
     func openProjectDocs(_ projectID: UUID, path: String? = ProjectDocs.claudeMD) {
         docsProjectID = projectID
         docsPath = path
@@ -174,13 +280,10 @@ extension AppModel {
         state.sessions.filter { $0.projectID == task.projectID && $0.taskID == task.taskID }
     }
 
-    /// The live session currently attached to the task, if any.
     func activeSession(for task: ArtelTask) -> SessionRecord? {
         sessions(for: task).first { status($0.id).activity != .exited }
     }
 
-    /// Tasks of a project after filtering, sorted by status, then most recently changed.
-    /// The filter of the sidebar: the task board's search and filters, none in the workspace.
     var sidebarFilter: TaskFilter { section == .workspace ? TaskFilter() : taskFilter }
 
     func visibleTasks(of project: Project) -> [ArtelTask] {
@@ -192,7 +295,6 @@ extension AppModel {
         }
     }
 
-    /// Why the task can't be dragged into the workspace right now (nil = it can).
     func launchBlocker(for task: ArtelTask) -> String? {
         if task.status.isClosed { return "The task is closed" }
         if launchingTasks.contains(task.id) { return "The task is launching" }
@@ -202,33 +304,25 @@ extension AppModel {
         return nil
     }
 
-    // MARK: - Editing
-
-    /// "New Task" (⌘N): opens the task window with a draft; the project is chosen there.
     func requestNewTask(projectID: UUID? = nil, title: String = "") {
-        // A draft already on screen keeps what was typed.
         guard newTaskDraft == nil else { return }
         guard let project = (projectID ?? focusedOrSelectedProjectID).flatMap(project) ?? state.projects.first
         else { return }
         newTaskInTaskWindow = keyWindowIsTask && isTaskWindowOpen
         newTaskDraft = TaskDraft(project: project, title: title,
                                  body: state.settings.taskTemplate ?? ArtelTask.bodyTemplate(),
-                                 agent: state.settings.effectiveDefaultAgentID)
+                                 agent: suggestedAgentID)
     }
 
-    /// The task window is on screen (an existing task or an archived session).
     var isTaskWindowOpen: Bool { openedTaskID != nil || openedNoTaskID != nil }
 
-    /// A launch / done / editor-choice dialog or an error alert is on screen.
     var hasFlowDialog: Bool { taskLaunch != nil || doneRequest != nil || editorRequest != nil || errorMessage != nil }
 
-    /// Dialogs follow the window the operator is working in; one already on screen stays where it is.
     func syncFlowHost() {
         guard !hasFlowDialog else { return }
         flowHostIsTask = keyWindowIsTask && isTaskWindowOpen
     }
 
-    /// Called whenever a window becomes key. Panels and popovers don't count; a sheet counts as its parent.
     func noteKeyWindow(_ window: NSWindow) {
         let w = window.sheetParent ?? window
         guard w.styleMask.contains(.titled) else { return }
@@ -237,7 +331,6 @@ extension AppModel {
         syncFlowHost()
     }
 
-    /// The task window is closing: forget what it showed and where dialogs go.
     func taskWindowWillClose(_ window: NSWindow) {
         guard window === taskWindow else { return }
         flushTaskSaves()
@@ -249,7 +342,6 @@ extension AppModel {
         newTaskInTaskWindow = false
     }
 
-    /// ⌘W: in the main window it closes the focused session (an operator choice); elsewhere it closes the window.
     func closeCommand() {
         if keyWindowIsMain {
             requestStopSession()
@@ -263,7 +355,6 @@ extension AppModel {
         keyWindowIsMain && focusedSessionID == nil && state.expandedSessionID == nil
     }
 
-    /// Creates the drafted task; the task window switches from the draft to it.
     @discardableResult
     func createTask(_ draft: TaskDraft) -> ArtelTask? {
         guard let project = project(draft.projectID) else {
@@ -288,11 +379,9 @@ extension AppModel {
         }
     }
 
-    /// Applies an edit in memory immediately and writes task.md shortly after (typing-friendly).
     func updateTask(_ task: ArtelTask, debounce: Bool = true) {
         guard let i = tasks.firstIndex(where: { $0.id == task.id }) else { return }
         var t = task
-        // Status changes made in Artel are the operator's (a launch moves a new task to "in progress" on their behalf).
         if tasks[i].status != t.status {
             record(t, TaskHistoryEntry(actor: .operator, kind: .status, from: tasks[i].status, to: t.status))
         }
@@ -315,7 +404,6 @@ extension AppModel {
         pendingTaskSaves[id]?.cancel()
         pendingTaskSaves.removeValue(forKey: id)
         guard var t = task(id), let project = project(t.projectID) else { return }
-        // task.md may have been edited outside Artel since we loaded it: merge, don't clobber.
         if let base = taskBaselines[id], let text = try? String(contentsOf: t.file, encoding: .utf8),
            let disk = TaskFile.parse(text, projectID: t.projectID, directory: t.directory), disk != base {
             t = ArtelTask.merged(local: t, base: base, disk: disk)
@@ -331,9 +419,6 @@ extension AppModel {
         }
     }
 
-    // MARK: - Launching
-
-    /// Entry point for drag-and-drop / ⌘R: validates and opens the launch dialog.
     func requestLaunch(taskID: String, intoSession sessionID: String?) {
         guard let task = task(taskID) else { return }
         if let blocker = launchBlocker(for: task) {
@@ -342,31 +427,34 @@ extension AppModel {
         }
         if let sessionID {
             guard let record = record(sessionID) else { return }
+            guard !record.isTerminal else {
+                errorMessage = "“\(record.name)” is a terminal. Drop the task onto an agent session or onto “+”."
+                return
+            }
             let activity = status(sessionID).activity
             guard Self.canReceiveTask(activity) else {
                 errorMessage = "Session “\(record.name)” is busy (\(activity.title)). Drag the task onto “+” to open a new one."
                 return
             }
         }
-        guard tmux != nil, agentPath(for: task.agent) != nil else {
-            errorMessage = "Install tmux and \(agent(for: task).displayName) first."
+        guard tmux != nil, isKnownAgent(task.agent, projectID: task.projectID),
+              agentPath(for: task.agent, projectID: task.projectID) != nil else {
+            let resolved = agent(for: task)
+            errorMessage = isKnownAgent(task.agent, projectID: task.projectID)
+                ? "Install tmux and \(resolved.displayName) first."
+                : "Agent “\(task.agent)” was not found. Choose another agent for \(task.taskID)."
             return
         }
         taskLaunch = TaskLaunchRequest(taskID: taskID, sessionID: sessionID)
     }
 
-    /// A session accepts a task only when nothing runs in it.
     static func canReceiveTask(_ activity: SessionActivity) -> Bool {
         [.ready, .idle, .exited, .error].contains(activity)
     }
 
-    /// The prompt frame from settings, or the built-in one.
     var promptFrame: String { state.settings.promptFrame ?? PromptTemplate.defaultFrame }
 
-    /// Confirmed launch: (worktree) → task.md update → session (new, continued or restarted in place).
-    /// A task runs in the project checkout unless it asks for — or already has — its own worktree.
     func launch(_ request: TaskLaunchRequest, model: String?, saveModel: Bool, clearContext: Bool, useWorktree: Bool) {
-        // The prompt is the task text: unsaved edits go in with it.
         guard saveDraft(.task(request.taskID)) else { return }
         guard var task = task(request.taskID), let project = project(task.projectID) else { return }
         let wantsWorktree = useWorktree || task.worktree != nil
@@ -374,30 +462,55 @@ extension AppModel {
             errorMessage = "A worktree requires git."
             return
         }
-        if wantsWorktree && task.worktree == nil && !project.isGitRepository {
-            errorMessage = "Project “\(project.name)” isn't a git repository, so a separate worktree isn't available."
+        guard ensureAgentTrusted(agentID: task.agent, projectID: project.id, proceed: { [weak self] in
+            self?.launch(request, model: model, saveModel: saveModel, clearContext: clearContext, useWorktree: useWorktree)
+        }) else {
             return
         }
         let branch = task.branch ?? WorktreeLayout.branch(for: task)
         let worktree = task.worktree ?? WorktreeLayout.path(project: project, taskID: task.taskID)
-        let base = baseBranch(for: project)
+        let fallbackBase = baseBranch(for: project)
+        let explicitBase = project.baseBranch
+        let needsRepoCheck = task.worktree == nil
         let git = self.git
         launchingTasks.insert(task.id)
 
         Task {
             if wantsWorktree, let git {
-                let result: Result<Void, Error> = await Task.detached {
-                    Result { try git.ensureWorktree(repo: project.path, path: worktree, branch: branch, base: base,
-                                                taskDir: TaskStore.dirName(project)) }
+                let result: Result<(isGit: Bool, branch: String?), Error> = await Task.detached(priority: .userInitiated) {
+                    let isGit = ProjectValidator.isGitRepository(project.url)
+                    if needsRepoCheck && !isGit {
+                        return .success((isGit: false, branch: nil))
+                    }
+                    let liveBranch = explicitBase ?? git.currentBranch(project.path)
+                    let base = liveBranch ?? fallbackBase
+                    return Result {
+                        try git.ensureWorktree(repo: project.path, path: worktree, branch: branch, base: base,
+                                               taskDir: TaskStore.dirName(project))
+                        return (isGit: isGit, branch: explicitBase == nil ? liveBranch : nil)
+                    }
                 }.value
-                if case .failure(let error) = result {
+                switch result {
+                case .failure(let error):
                     launchingTasks.remove(task.id)
                     errorMessage = "Couldn't prepare the worktree for \(task.taskID): \(error.localizedDescription)"
                     return
+                case .success(let info):
+                    knownGitRepoChecks.insert(project.id)
+                    if info.isGit {
+                        if !gitRepoProjects.contains(project.id) { gitRepoProjects.insert(project.id) }
+                        if let liveBranch = info.branch, cachedBaseBranches[project.id] != liveBranch {
+                            cachedBaseBranches[project.id] = liveBranch
+                        }
+                    } else if needsRepoCheck {
+                        gitRepoProjects.remove(project.id)
+                        launchingTasks.remove(task.id)
+                        errorMessage = "Project “\(project.name)” isn't a git repository, so a separate worktree isn't available."
+                        return
+                    }
                 }
             }
             launchingTasks.remove(task.id)
-            // Re-read: the task may have been edited while git was working.
             task = self.task(request.taskID) ?? task
             let cwd = wantsWorktree ? worktree : project.path
             if wantsWorktree {
@@ -414,14 +527,14 @@ extension AppModel {
             let prompt = TaskPrompt.build(task: task, project: project, worktree: wantsWorktree ? worktree : nil,
                                           frame: promptFrame)
             let sessionModel = model ?? task.model
+            let permission = agent(for: task).permissionMode(for: project.permissionMode)
 
             if let sessionID = request.sessionID, var record = record(sessionID) {
-                let sameTask = record.taskID == task.taskID && record.projectID == task.projectID && record.cwd == cwd
+                let sameTask = record.taskID == task.taskID && record.projectID == task.projectID
+                    && record.cwd == cwd && record.agentID == task.agent
                 if sameTask && status(sessionID).activity != .exited {
                     continueInSession(record, prompt: prompt, clearContext: clearContext, model: sessionModel)
                 } else {
-                    // Different task (or dead process): restart the agent in this slot, in the task's directory.
-                    tmux?.kill(record.tmuxName)
                     terminals.discard(record.id)
                     record.name = Self.sessionName(for: task)
                     record.projectID = task.projectID
@@ -429,28 +542,29 @@ extension AppModel {
                     record.agentID = task.agent
                     record.cwd = cwd
                     record.model = sessionModel
-                    record.permissionMode = project.permissionMode
+                    record.permissionMode = permission
                     record.conversationID = UUID().uuidString.lowercased()
                     record.exited = false
                     replace(record)
-                    statuses[record.id] = SessionStatus(activity: .starting)
+                    setStatus(SessionStatus(activity: .starting), for: record.id)
                     terminalEpoch[record.id, default: 0] += 1
-                    launch(record, resume: false, prompt: prompt)
-                    saveNow()
+                    launch(record, resume: false, prompt: prompt, killExisting: true)
+                    saveImmediatelyAsync()
                 }
                 if !task.sessions.contains(record.id) { task.sessions.append(record.id) }
                 focus(record.id)
             } else {
                 var record = SessionRecord(name: Self.sessionName(for: task), projectID: project.id, cwd: cwd,
                                            agentID: task.agent, model: sessionModel,
-                                           permissionMode: project.permissionMode, tabID: selectedTabID)
+                                           permissionMode: permission, tabID: selectedTabID)
                 record.taskID = task.taskID
                 record.conversationID = UUID().uuidString.lowercased()
+                logOffsets[record.id] = 0
                 state.lastSessionSettings = SessionLaunchSettings(record)
                 state.sessions.append(record)
-                saveNow()
-                statuses[record.id] = SessionStatus(activity: .starting)
-                // Tasks for the record must be visible to launch() (it adds the task dir to --add-dir).
+                addPane(record.id)
+                saveImmediatelyAsync()
+                setStatus(SessionStatus(activity: .starting), for: record.id)
                 updateTask(task, debounce: false)
                 launch(record, resume: false, prompt: prompt)
                 task.sessions.append(record.id)
@@ -460,85 +574,139 @@ extension AppModel {
         }
     }
 
-    /// Same task, live agent: optionally `/clear` (and `/model`), then paste the prompt.
     func continueInSession(_ record: SessionRecord, prompt: String, clearContext: Bool, model: String?) {
         guard let tmux else { return }
         var record = record
         let name = record.tmuxName
         let id = record.id
-        // kimi's `/model` has no argument form: a model change means restarting the process
-        // (the context is lost, same as clearing it).
-        if agent(for: record).agentID == KimiCodeAgent.id, let model, model != record.model {
-            tmux.kill(name)
+        let codex = (agent(for: record).baseAgentID ?? record.agentID) == CodexAgent.id
+        let kimi = (agent(for: record).baseAgentID ?? record.agentID) == KimiCodeAgent.id
+        let changeModel = model != nil && model != record.model
+        if (codex && (clearContext || changeModel)) || (kimi && changeModel) {
+            let resume = codex && !clearContext
+            if resume {
+                let currentStatus = status(id)
+                guard let conversation = currentStatus.claudeSessionID else {
+                    errorMessage = "Changing the model requires a saved Codex conversation. Check /hooks or choose to clear context."
+                    return
+                }
+                let sessionAgent = agent(for: record)
+                let transcriptPath = currentStatus.transcriptPath
+                let cwd = record.cwd
+                Task { [weak self] in
+                    let canResume = await Task.detached(priority: .userInitiated) {
+                        sessionAgent.canResume(conversationID: conversation, transcriptPath: transcriptPath, cwd: cwd)
+                    }.value
+                    guard let self else { return }
+                    guard canResume else {
+                        self.errorMessage = "Changing the model requires a saved Codex conversation. Check /hooks or choose to clear context."
+                        return
+                    }
+                    guard var current = self.record(id) else { return }
+                    current.conversationID = conversation
+                    current.model = model ?? current.model
+                    current.exited = false
+                    self.replace(current)
+                    self.terminals.discard(id)
+                    self.setStatus(SessionStatus(activity: .starting), for: id)
+                    self.terminalEpoch[id, default: 0] += 1
+                    self.launch(current, resume: true, prompt: prompt, killExisting: true)
+                }
+                return
+            }
+            record.conversationID = UUID().uuidString.lowercased()
             terminals.discard(id)
-            record.model = model
+            record.model = model ?? record.model
             record.exited = false
             replace(record)
-            statuses[id] = SessionStatus(activity: .starting)
+            setStatus(SessionStatus(activity: .starting), for: id)
             terminalEpoch[id, default: 0] += 1
-            launch(record, resume: false, prompt: prompt)
+            launch(record, resume: false, prompt: prompt, killExisting: true)
             return
         }
-        Task {
+        let supportsHooks = agent(for: record).supportsHooks
+        Task { [weak self] in
             do {
-                if clearContext {
-                    // `/clear` works in both CLIs (kimi alias for a fresh in-place session).
-                    try tmux.sendLine("/clear", to: name)
-                    // Wait for SessionStart(clear) → ready, max ~6 s.
+                if clearContext && supportsHooks {
+                    try await tmux.sendLineAsync("/clear", to: name)
                     for _ in 0..<30 {
                         try? await Task.sleep(for: .milliseconds(200))
-                        if status(id).activity == .ready { break }
+                        guard let self else { return }
+                        if self.status(id).activity == .ready { break }
                     }
                 }
-                if let model, model != record.model {
-                    try tmux.sendLine("/model \(model)", to: name)
+                if let model, model != record.model, supportsHooks {
+                    try await tmux.sendLineAsync("/model \(model)", to: name)
                     try? await Task.sleep(for: .milliseconds(800))
-                    record.model = model
-                    replace(record)
+                    guard let self else { return }
+                    var updated = self.record(id) ?? record
+                    updated.model = model
+                    self.replace(updated)
                 }
-                try tmux.paste(prompt, into: name, submit: true)
+                try await tmux.pasteAsync(prompt, into: name, submit: true)
             } catch {
-                errorMessage = "Couldn't send the task to the session: \(error.localizedDescription)"
+                self?.errorMessage = "Couldn't send the task to the session: \(error.localizedDescription)"
             }
         }
     }
 
     static func sessionName(for task: ArtelTask) -> String { "\(task.taskID) · \(task.title)" }
 
-    // MARK: - Commit .artel
-
     func requestCommit(projectID: UUID) {
         guard let git, let project = project(projectID) else { return }
         flushTaskSaves()
-        let taskDir = TaskStore.dirName(project)
-        let changes = git.artelChanges(repo: project.path, taskDir: taskDir)
-        guard !changes.isEmpty else {
-            errorMessage = "There are no changes in \(taskDir)/ of project “\(project.name)”."
-            artelDirty.remove(projectID)
-            return
+        let repoPath = project.path
+        let projectName = project.name
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let taskDir = TaskStore.dirName(project)
+            let changes = git.artelChanges(repo: repoPath, taskDir: taskDir)
+            let preview = TaskCommitPreview(taskDir: taskDir, changes: changes)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard !changes.isEmpty else {
+                    self.errorMessage = "There are no changes in \(taskDir)/ of project “\(projectName)”."
+                    self.artelDirty.remove(projectID)
+                    return
+                }
+                let projectTasks = self.tasks.filter { $0.projectID == projectID }
+                self.commitRequest = CommitRequest(
+                    projectID: projectID,
+                    preview: preview,
+                    message: Self.commitMessage(changes: changes, taskDir: taskDir, tasks: projectTasks)
+                )
+            }
         }
-        commitRequest = CommitRequest(projectID: projectID, changes: changes,
-                                      message: Self.commitMessage(changes: changes, taskDir: taskDir,
-                                                                           tasks: tasks.filter { $0.projectID == projectID }))
     }
 
     func performCommit(_ request: CommitRequest, message: String) {
         guard let git, let project = project(request.projectID) else { return }
-        do {
-            try git.commitArtel(repo: project.path, taskDir: TaskStore.dirName(project), message: message)
-            artelDirty.remove(project.id)
-            commitRequest = nil
-        } catch {
-            errorMessage = error.localizedDescription
+        let requestID = request.id
+        guard committingRequestIDs.insert(requestID).inserted else { return }
+        let repoPath = project.path
+        let projectID = project.id
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let taskDir = TaskStore.dirName(project)
+            let result = Result { try git.commitArtel(repo: repoPath, taskDir: taskDir, message: message) }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.committingRequestIDs.remove(requestID)
+                switch result {
+                case .success:
+                    self.artelDirty.remove(projectID)
+                    if self.commitRequest?.id == requestID {
+                        self.commitRequest = nil
+                    }
+                case .failure(let error):
+                    self.errorMessage = error.localizedDescription
+                }
+            }
         }
     }
 
-    /// `artel: ARTEL-12 → in-progress, ARTEL-14 created`
     static func commitMessage(changes: [String], taskDir: String = TaskStore.folderName, tasks: [ArtelTask]) -> String {
         var parts: [String] = []
         var seen = Set<String>()
         for line in changes {
-            // porcelain: "XY path"
             let path = String(line.dropFirst(3))
             let comps = path.split(separator: "/")
             guard comps.count >= 3, comps[0] == taskDir, comps[1] == "tasks" else { continue }

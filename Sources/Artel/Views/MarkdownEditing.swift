@@ -3,27 +3,20 @@ import AppKit
 import MarkdownUI
 import SwiftUI
 
-/// What the page editor can complete after `](` and `[[`: the documentation pages, linked relative to `page`.
 struct LinkCompletionSource {
     var page: String
     var pages: [(path: String, title: String)]
 }
 
-/// Markdown text editor (NSTextView) with light syntax highlighting.
-/// Dropped files/URLs become references at the drop point via `referencesForDrop`; a pasted image goes through
-/// `pasteImage`. Esc and ⌘⏎ call `onExit` (leave the editor).
 struct MarkdownTextEditor: NSViewRepresentable {
     @Binding var text: String
-    /// Set by the parent to insert text at the cursor (toolbar buttons).
+    var documentID: String = ""
     var insertion: Binding<String?> = .constant(nil)
     var referencesForDrop: (([URL]) -> [String])?
-    /// Saves pasted image data (PNG) and returns the markdown to insert; nil = paste as usual.
     var pasteImage: ((Data) -> String?)?
     var completion: LinkCompletionSource?
     var onExit: (() -> Void)?
-    /// The selected range (UTF-16) after every selection change.
     var onSelection: ((NSRange) -> Void)?
-    /// Editor font; code spans use the code font's family at the editor's size.
     var font: FontChoice = AppFonts.shared.settings.editor
     var codeFont: FontChoice = AppFonts.shared.settings.code
 
@@ -52,9 +45,23 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
         override func paste(_ sender: Any?) {
             let pb = NSPasteboard.general
-            if let pasteImage, pb.string(forType: .string) == nil, let data = Self.pngData(pb), let markdown = pasteImage(data) {
-                insertText(markdown, replacementRange: selectedRange())
-                return
+            if let pasteImage, pb.string(forType: .string) == nil {
+                if let png = pb.data(forType: .png) {
+                    if let markdown = pasteImage(png) {
+                        insertText(markdown, replacementRange: selectedRange())
+                        return
+                    }
+                } else if let tiff = pb.data(forType: .tiff) {
+                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                        let png = Self.encodePNG(fromTIFF: tiff)
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.window != nil, let png, let handler = self.pasteImage,
+                                  let markdown = handler(png) else { return }
+                            self.insertText(markdown, replacementRange: self.selectedRange())
+                        }
+                    }
+                    return
+                }
             }
             if let referencesForDrop, pb.string(forType: .string) == nil,
                let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
@@ -64,13 +71,17 @@ struct MarkdownTextEditor: NSViewRepresentable {
             super.paste(sender)
         }
 
-        static func pngData(_ pb: NSPasteboard) -> Data? {
-            if let png = pb.data(forType: .png) { return png }
-            guard let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        nonisolated static func encodePNG(fromTIFF tiff: Data) -> Data? {
+            guard let rep = NSBitmapImageRep(data: tiff) else { return nil }
             return rep.representation(using: .png, properties: [:])
         }
 
-        /// While the completion list is open the arrows move through it, ⏎/⇥ insert the item and Esc closes it.
+        static func pngData(_ pb: NSPasteboard) -> Data? {
+            if let png = pb.data(forType: .png) { return png }
+            guard let tiff = pb.data(forType: .tiff) else { return nil }
+            return encodePNG(fromTIFF: tiff)
+        }
+
         override func doCommand(by selector: Selector) {
             if completionPopup.isVisible {
                 switch selector {
@@ -85,12 +96,10 @@ struct MarkdownTextEditor: NSViewRepresentable {
             super.doCommand(by: selector)
         }
 
-        /// Esc leaves the editor. Without `onExit` it does nothing: NSTextView would open the system word completion.
         override func cancelOperation(_ sender: Any?) {
             if completionPopup.isVisible { completionPopup.hide() } else { onExit?() }
         }
 
-        /// ⌘⏎ leaves the editor; it beats the menu's ⌘⏎ while the editor has the keyboard.
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if let onExit, flags == .command, event.keyCode == 36 || event.keyCode == 76, window?.firstResponder === self {
@@ -110,7 +119,6 @@ struct MarkdownTextEditor: NSViewRepresentable {
             super.viewWillMove(toWindow: newWindow)
         }
 
-        /// Shows `items` under the text at `range`, or hides the list when there are none.
         func showCompletions(_ items: [DocsCompletion.Candidate], below range: NSRange) {
             guard !items.isEmpty, let window else { completionPopup.hide(); return }
             let anchor = firstRect(forCharacterRange: range, actualRange: nil)
@@ -121,16 +129,207 @@ struct MarkdownTextEditor: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownTextEditor
         var isUpdating = false
-        var appliedFonts: (FontChoice, FontChoice)?
+        var lastDocumentID: String?
+        var appliedFonts: MarkdownHighlighter.FontPair?
+        var lastHighlightedText: String?
+        private var multilineSpans: [MarkdownHighlighter.MultilineSpan] = []
+        private var pendingEditRange: NSRange?
+        private var pendingEditNeedsFullHighlight = false
+        private var fullHighlightWorkItem: DispatchWorkItem?
+        private var lastReportedSelection: NSRange?
+        private var selectionDispatchScheduled = false
+
         init(_ parent: MarkdownTextEditor) { self.parent = parent }
+
+        func cancelPendingWork() {
+            fullHighlightWorkItem?.cancel()
+            fullHighlightWorkItem = nil
+        }
+
+        func resetDocumentState(on tv: EditorView, text: String, documentID: String, font: FontChoice, code: FontChoice) {
+            lastDocumentID = documentID
+            cancelPendingWork()
+            pendingEditRange = nil
+            pendingEditNeedsFullHighlight = false
+            multilineSpans = []
+            lastReportedSelection = nil
+            tv.completionPopup.hide()
+            if tv.hasMarkedText() { tv.unmarkText() }
+            isUpdating = true
+            tv.string = text
+            isUpdating = false
+            tv.undoManager?.removeAllActions()
+            tv.setSelectedRange(NSRange(location: 0, length: 0))
+            tv.scrollToBeginningOfDocument(nil)
+            lastHighlightedText = nil
+            applyFullOrInitialHighlight(to: tv, font: font, code: code)
+        }
+
+        func applyFullOrInitialHighlight(to tv: EditorView, font: FontChoice, code: FontChoice) {
+            let fontPair = MarkdownHighlighter.FontPair(editor: font, code: code)
+            if lastHighlightedText == tv.string, appliedFonts == fontPair, fullHighlightWorkItem == nil {
+                return
+            }
+            cancelPendingWork()
+            pendingEditRange = nil
+            pendingEditNeedsFullHighlight = false
+            let ns = tv.string as NSString
+            if ns.length == 0 {
+                multilineSpans = []
+                MarkdownHighlighter.resetTypingAttributes(on: tv, font: font, code: code)
+            } else if ns.length <= MarkdownHighlighter.immediateFullHighlightLimit {
+                multilineSpans = MarkdownHighlighter.apply(to: tv, font: font, code: code)
+            } else {
+                multilineSpans = []
+                let initial = ns.paragraphRange(for: NSRange(location: 0, length: min(ns.length, MarkdownHighlighter.initialChunkLimit)))
+                _ = MarkdownHighlighter.apply(to: tv, font: font, code: code, in: initial, multilineSpans: [])
+                scheduleFullHighlight(for: tv)
+            }
+            lastHighlightedText = tv.string
+            appliedFonts = fontPair
+        }
+
+        func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
+            guard !isUpdating, let replacement = replacementString else { return true }
+            let ns = textView.string as NSString
+            let safeLoc = max(0, min(affectedCharRange.location, ns.length))
+            let safeLen = max(0, min(affectedCharRange.length, ns.length - safeLoc))
+            let safeAffected = NSRange(location: safeLoc, length: safeLen)
+            let oldParagraph = ns.paragraphRange(for: safeAffected)
+            let oldChunk = ns.substring(with: oldParagraph)
+            let replacementLen = (replacement as NSString).length
+
+            if MarkdownHighlighter.containsMultilineDelimiter(oldChunk)
+                || MarkdownHighlighter.containsMultilineDelimiter(replacement) {
+                pendingEditNeedsFullHighlight = true
+            }
+
+            let nextRange = NSRange(location: safeLoc, length: replacementLen)
+            if let existing = pendingEditRange {
+                pendingEditNeedsFullHighlight = true
+                pendingEditRange = NSUnionRange(existing, nextRange)
+            } else {
+                let delta = replacementLen - safeLen
+                if !adjustMultilineSpans(for: safeAffected, delta: delta) {
+                    pendingEditNeedsFullHighlight = true
+                }
+                pendingEditRange = nextRange
+            }
+            return true
+        }
 
         func textDidChange(_ notification: Notification) {
             guard !isUpdating, let tv = notification.object as? EditorView else { return }
             let s = tv.string
-            // Restyling the storage would wipe the input method's marked-text underline; restyle once it is committed.
-            if !tv.hasMarkedText() { MarkdownHighlighter.apply(to: tv, font: parent.font, code: parent.codeFont) }
+            if !tv.hasMarkedText() {
+                highlightAfterEdit(tv, text: s)
+            }
             if parent.text != s { parent.text = s }
             updateCompletions(tv)
+        }
+
+        private func highlightAfterEdit(_ tv: EditorView, text: String) {
+            let fonts = MarkdownHighlighter.FontPair(editor: parent.font, code: parent.codeFont)
+            guard text != lastHighlightedText || appliedFonts != fonts else {
+                pendingEditRange = nil
+                pendingEditNeedsFullHighlight = false
+                return
+            }
+
+            let ns = text as NSString
+            if ns.length == 0 {
+                cancelPendingWork()
+                multilineSpans = []
+                pendingEditRange = nil
+                pendingEditNeedsFullHighlight = false
+                MarkdownHighlighter.resetTypingAttributes(on: tv, font: parent.font, code: parent.codeFont)
+                lastHighlightedText = text
+                appliedFonts = fonts
+                return
+            }
+
+            let editedRange = pendingEditRange
+            var needsFull = pendingEditNeedsFullHighlight || appliedFonts != fonts
+            pendingEditRange = nil
+            pendingEditNeedsFullHighlight = false
+
+            if let editedRange {
+                let loc = max(0, min(editedRange.location, ns.length))
+                let len = max(0, min(editedRange.length, ns.length - loc))
+                let newParagraph = ns.paragraphRange(for: NSRange(location: loc, length: len))
+                if !needsFull {
+                    let newChunk = ns.substring(with: newParagraph)
+                    if MarkdownHighlighter.containsMultilineDelimiter(newChunk) {
+                        needsFull = true
+                    }
+                }
+                _ = MarkdownHighlighter.apply(
+                    to: tv,
+                    font: parent.font,
+                    code: parent.codeFont,
+                    in: newParagraph,
+                    multilineSpans: multilineSpans
+                )
+                if needsFull || fullHighlightWorkItem != nil {
+                    scheduleFullHighlight(for: tv)
+                }
+            } else if ns.length <= MarkdownHighlighter.immediateFullHighlightLimit {
+                cancelPendingWork()
+                multilineSpans = MarkdownHighlighter.apply(to: tv, font: parent.font, code: parent.codeFont)
+            } else {
+                let sel = tv.selectedRange()
+                let loc = max(0, min(sel.location, ns.length))
+                let len = max(0, min(sel.length, ns.length - loc))
+                let para = ns.paragraphRange(for: NSRange(location: loc, length: len))
+                _ = MarkdownHighlighter.apply(
+                    to: tv,
+                    font: parent.font,
+                    code: parent.codeFont,
+                    in: para,
+                    multilineSpans: multilineSpans
+                )
+                scheduleFullHighlight(for: tv)
+            }
+
+            lastHighlightedText = text
+            appliedFonts = fonts
+        }
+
+        private func adjustMultilineSpans(for oldRange: NSRange, delta: Int) -> Bool {
+            var clean = true
+            for i in multilineSpans.indices {
+                var span = multilineSpans[i]
+                if span.range.upperBound <= oldRange.location {
+                    continue
+                } else if span.range.location >= oldRange.upperBound {
+                    span.range.location += delta
+                    multilineSpans[i] = span
+                } else if oldRange.location > span.range.location && oldRange.upperBound < span.range.upperBound {
+                    span.range.length = max(0, span.range.length + delta)
+                    multilineSpans[i] = span
+                } else {
+                    clean = false
+                }
+            }
+            return clean
+        }
+
+        private func scheduleFullHighlight(for tv: EditorView) {
+            fullHighlightWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self, weak tv] in
+                guard let self, let tv else { return }
+                self.fullHighlightWorkItem = nil
+                guard !tv.hasMarkedText() else { return }
+                self.multilineSpans = MarkdownHighlighter.apply(
+                    to: tv,
+                    font: self.parent.font,
+                    code: self.parent.codeFont
+                )
+                self.lastHighlightedText = tv.string
+                self.appliedFonts = MarkdownHighlighter.FontPair(editor: self.parent.font, code: self.parent.codeFont)
+            }
+            fullHighlightWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: item)
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -138,9 +337,18 @@ struct MarkdownTextEditor: NSViewRepresentable {
             if tv.completionPopup.isVisible, DocsCompletion.query(in: tv.string, caret: tv.selectedRange().location) == nil {
                 tv.completionPopup.hide()
             }
-            guard let onSelection = parent.onSelection else { return }
+            guard parent.onSelection != nil else { return }
             let range = tv.selectedRange()
-            DispatchQueue.main.async { onSelection(range) }
+            guard range != lastReportedSelection else { return }
+            lastReportedSelection = range
+            guard !selectionDispatchScheduled else { return }
+            selectionDispatchScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.selectionDispatchScheduled = false
+                guard let reported = self.lastReportedSelection else { return }
+                self.parent.onSelection?(reported)
+            }
         }
 
         private func updateCompletions(_ tv: EditorView) {
@@ -160,7 +368,6 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    /// The editor takes whatever space it is offered, so a split view's column never follows the text's line wrapping.
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 160))
     }
@@ -188,11 +395,10 @@ struct MarkdownTextEditor: NSViewRepresentable {
         tv.textContainer?.lineFragmentPadding = 10
         tv.delegate = context.coordinator
         configure(tv)
+        context.coordinator.lastDocumentID = documentID
         tv.string = text
-        MarkdownHighlighter.apply(to: tv, font: font, code: codeFont)
-        context.coordinator.appliedFonts = (font, codeFont)
+        context.coordinator.applyFullOrInitialHighlight(to: tv, font: font, code: codeFont)
         if onExit != nil {
-            // A page opened for editing takes the keyboard right away.
             DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
         }
         return scroll
@@ -208,30 +414,33 @@ struct MarkdownTextEditor: NSViewRepresentable {
         guard let tv = scroll.documentView as? EditorView else { return }
         context.coordinator.parent = self
         configure(tv)
-        // Only replace on external changes, so typing doesn't lose the caret.
-        if tv.string != text && !tv.hasMarkedText() {
+        let documentChanged = context.coordinator.lastDocumentID != documentID
+        if documentChanged {
+            context.coordinator.resetDocumentState(on: tv, text: text, documentID: documentID, font: font, code: codeFont)
+        } else if tv.string != text && !tv.hasMarkedText() {
             let selection = tv.selectedRange()
             context.coordinator.isUpdating = true
             tv.string = text
             context.coordinator.isUpdating = false
-            MarkdownHighlighter.apply(to: tv, font: font, code: codeFont)
-            context.coordinator.appliedFonts = (font, codeFont)
+            context.coordinator.applyFullOrInitialHighlight(to: tv, font: font, code: codeFont)
             if selection.upperBound <= (text as NSString).length { tv.setSelectedRange(selection) }
         }
-        if let applied = context.coordinator.appliedFonts, applied != (font, codeFont) {
+        let currentFonts = MarkdownHighlighter.FontPair(editor: font, code: codeFont)
+        if context.coordinator.appliedFonts != currentFonts {
             tv.font = MarkdownHighlighter.baseFont(font)
-            MarkdownHighlighter.apply(to: tv, font: font, code: codeFont)
-            context.coordinator.appliedFonts = (font, codeFont)
+            context.coordinator.applyFullOrInitialHighlight(to: tv, font: font, code: codeFont)
         }
-        if let value = insertion.wrappedValue, !value.isEmpty {
+        if !documentChanged, let value = insertion.wrappedValue, !value.isEmpty {
             tv.insertText(value, replacementRange: tv.selectedRange())
             DispatchQueue.main.async { insertion.wrappedValue = nil }
         }
     }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.cancelPendingWork()
+    }
 }
 
-/// The link completion list: a borderless child panel under the caret. It never takes the keyboard; the editor
-/// forwards the arrows, ⏎/⇥ and Esc to it (`EditorView.doCommand`).
 @MainActor final class CompletionPopup: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private var items: [DocsCompletion.Candidate] = []
     var onPick: ((DocsCompletion.Candidate) -> Void)?
@@ -278,7 +487,6 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
     var isVisible: Bool { panel.isVisible }
 
-    /// `anchor` is the completed text's rect in screen coordinates.
     func show(_ items: [DocsCompletion.Candidate], under anchor: NSRect, in window: NSWindow) {
         let previous = table.selectedRow >= 0 && table.selectedRow < self.items.count ? self.items[table.selectedRow] : nil
         self.items = items
@@ -340,15 +548,88 @@ struct MarkdownTextEditor: NSViewRepresentable {
     }
 }
 
-/// Regex-based styling for markdown source: headings, emphasis, code, links and `@path` references.
-/// Task texts and docs are prose: the system font, with monospace only for code and `@path` references.
 enum MarkdownHighlighter {
+    static let immediateFullHighlightLimit = 20_000
+    static let initialChunkLimit = 16_000
+
     static func baseFont(_ font: FontChoice) -> NSFont { font.nsFont(monospaced: false) }
     static func codeFont(_ code: FontChoice, editor: FontChoice) -> NSFont {
         FontChoice(family: code.family, size: editor.size - 0.5).nsFont(monospaced: true)
     }
 
-    nonisolated(unsafe) static let rules: [(NSRegularExpression, Style)] = ([
+    struct FontPair: Equatable {
+        let editor: FontChoice
+        let code: FontChoice
+    }
+
+    struct MultilineSpan {
+        var range: NSRange
+        var style: Style
+    }
+
+    private struct FontPalette {
+        let font: FontChoice
+        let codeChoice: FontChoice
+        let baseAttributes: [NSAttributedString.Key: Any]
+        let headingAttributes: [NSAttributedString.Key: Any]
+        let boldAttributes: [NSAttributedString.Key: Any]
+        let codeAttributes: [NSAttributedString.Key: Any]
+        let markerAttributes: [NSAttributedString.Key: Any]
+        let quoteAttributes: [NSAttributedString.Key: Any]
+        let linkAttributes: [NSAttributedString.Key: Any]
+        let referenceAttributes: [NSAttributedString.Key: Any]
+        let commentAttributes: [NSAttributedString.Key: Any]
+        let codeBlockAttributes: [NSAttributedString.Key: Any]
+
+        func attributes(for style: Style) -> [NSAttributedString.Key: Any] {
+            switch style {
+            case .heading: headingAttributes
+            case .bold: boldAttributes
+            case .code: codeAttributes
+            case .marker: markerAttributes
+            case .quote: quoteAttributes
+            case .link: linkAttributes
+            case .reference: referenceAttributes
+            case .comment: commentAttributes
+            case .codeBlock: codeBlockAttributes
+            }
+        }
+    }
+
+    @MainActor private static var cachedPalette: FontPalette?
+
+    @MainActor private static func palette(font: FontChoice, code codeChoice: FontChoice) -> FontPalette {
+        if let cached = cachedPalette, cached.font == font, cached.codeChoice == codeChoice {
+            return cached
+        }
+        let base = baseFont(font)
+        let bold = NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)
+        let code = codeFont(codeChoice, editor: font)
+        let heading = NSFontManager.shared.convert(
+            FontChoice(family: font.family, size: font.size + 2).nsFont(monospaced: false), toHaveTrait: .boldFontMask)
+        let created = FontPalette(
+            font: font,
+            codeChoice: codeChoice,
+            baseAttributes: [.font: base, .foregroundColor: NSColor.textColor],
+            headingAttributes: [.font: heading, .foregroundColor: NSColor.labelColor],
+            boldAttributes: [.font: bold],
+            codeAttributes: [.font: code, .foregroundColor: NSColor.systemPink],
+            markerAttributes: [.foregroundColor: NSColor.secondaryLabelColor],
+            quoteAttributes: [.foregroundColor: NSColor.secondaryLabelColor],
+            linkAttributes: [.foregroundColor: NSColor.linkColor],
+            referenceAttributes: [.font: code, .foregroundColor: NSColor.linkColor],
+            commentAttributes: [.foregroundColor: NSColor.tertiaryLabelColor],
+            codeBlockAttributes: [
+                .font: code,
+                .foregroundColor: NSColor.systemPink,
+                .backgroundColor: NSColor.quaternaryLabelColor.withAlphaComponent(0.08),
+            ]
+        )
+        cachedPalette = created
+        return created
+    }
+
+    static let lineRules: [(NSRegularExpression, Style)] = ([
         (#"(?m)^#{1,6} .*$"#, .heading),
         (#"\*\*[^*\n]+\*\*"#, .bold),
         (#"`[^`\n]+`"#, .code),
@@ -358,52 +639,94 @@ enum MarkdownHighlighter {
         (#"(?<![\w/@.])@[\w./-]+"#, .reference),
         (#"https?://[^\s)]+"#, .link),
         (#"(?m)^- \[[ xX]\]"#, .marker),
+    ] as [(String, Style)]).map { (try! NSRegularExpression(pattern: $0.0), $0.1) }
+
+    static let multilineRules: [(NSRegularExpression, Style)] = ([
         (#"(?s)<!--.*?-->"#, .comment),
         (#"(?ms)^```.*?^```\s*$"#, .codeBlock),
     ] as [(String, Style)]).map { (try! NSRegularExpression(pattern: $0.0), $0.1) }
 
+    static let rules: [(NSRegularExpression, Style)] = lineRules + multilineRules
+
     enum Style { case heading, bold, code, marker, quote, link, reference, comment, codeBlock }
 
-    @MainActor static func apply(to tv: NSTextView, font: FontChoice, code codeChoice: FontChoice) {
-        guard let storage = tv.textStorage else { return }
+    static func containsMultilineDelimiter(_ text: String) -> Bool {
+        text.contains("```") || text.contains("<!--") || text.contains("-->")
+    }
+
+    @MainActor static func resetTypingAttributes(on tv: NSTextView, font: FontChoice, code codeChoice: FontChoice) {
+        tv.typingAttributes = palette(font: font, code: codeChoice).baseAttributes
+    }
+
+    @MainActor
+    @discardableResult
+    static func apply(
+        to tv: NSTextView,
+        font: FontChoice,
+        code codeChoice: FontChoice,
+        in targetRange: NSRange? = nil,
+        multilineSpans: [MultilineSpan]? = nil
+    ) -> [MultilineSpan] {
+        guard let storage = tv.textStorage else { return [] }
         let text = storage.string
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-        guard full.length > 0 else { return }
-        let base = baseFont(font)
-        let bold = NSFontManager.shared.convert(base, toHaveTrait: .boldFontMask)
-        let code = codeFont(codeChoice, editor: font)
-        let heading = NSFontManager.shared.convert(
-            FontChoice(family: font.family, size: font.size + 2).nsFont(monospaced: false), toHaveTrait: .boldFontMask)
+        let styles = palette(font: font, code: codeChoice)
+        guard full.length > 0 else {
+            tv.typingAttributes = styles.baseAttributes
+            return []
+        }
+
+        let isFull: Bool
+        let range: NSRange
+        if let targetRange {
+            let loc = max(0, min(targetRange.location, full.length))
+            let len = max(0, min(targetRange.length, full.length - loc))
+            let expanded = ns.paragraphRange(for: NSRange(location: loc, length: len))
+            range = expanded
+            isFull = expanded.location == 0 && expanded.length >= full.length
+        } else {
+            range = full
+            isFull = true
+        }
+        guard range.length > 0 else { return multilineSpans ?? [] }
+
         storage.beginEditing()
         defer { storage.endEditing() }
-        storage.setAttributes([.font: base, .foregroundColor: NSColor.textColor], range: full)
-        tv.typingAttributes = [.font: base, .foregroundColor: NSColor.textColor]
-        for (re, style) in rules {
-            for m in re.matches(in: text, range: full) {
-                let r = m.range
-                switch style {
-                case .heading:
-                    storage.addAttributes([.font: heading,
-                                      .foregroundColor: NSColor.labelColor], range: r)
-                case .bold: storage.addAttributes([.font: bold], range: r)
-                case .code: storage.addAttributes([.font: code, .foregroundColor: NSColor.systemPink], range: r)
-                case .marker: storage.addAttributes([.foregroundColor: NSColor.secondaryLabelColor], range: r)
-                case .quote: storage.addAttributes([.foregroundColor: NSColor.secondaryLabelColor], range: r)
-                case .link: storage.addAttributes([.foregroundColor: NSColor.linkColor], range: r)
-                case .reference: storage.addAttributes([.font: code, .foregroundColor: NSColor.linkColor], range: r)
-                case .comment: storage.addAttributes([.foregroundColor: NSColor.tertiaryLabelColor], range: r)
-                case .codeBlock:
-                    storage.addAttributes([.font: code, .foregroundColor: NSColor.systemPink,
-                                      .backgroundColor: NSColor.quaternaryLabelColor.withAlphaComponent(0.08)], range: r)
+        storage.setAttributes(styles.baseAttributes, range: range)
+        tv.typingAttributes = styles.baseAttributes
+
+        for (re, style) in lineRules {
+            let attrs = styles.attributes(for: style)
+            for m in re.matches(in: text, range: range) {
+                storage.addAttributes(attrs, range: m.range)
+            }
+        }
+
+        if isFull {
+            var spans: [MultilineSpan] = []
+            for (re, style) in multilineRules {
+                let attrs = styles.attributes(for: style)
+                for m in re.matches(in: text, range: range) {
+                    storage.addAttributes(attrs, range: m.range)
+                    spans.append(MultilineSpan(range: m.range, style: style))
                 }
             }
+            return spans
+        } else {
+            if let spans = multilineSpans {
+                for span in spans {
+                    let overlap = NSIntersectionRange(span.range, range)
+                    if overlap.length > 0 {
+                        storage.addAttributes(styles.attributes(for: span.style), range: overlap)
+                    }
+                }
+            }
+            return multilineSpans ?? []
         }
     }
 }
 
-/// Rendered markdown (MarkdownUI). `@path` references and relative links become `artel-doc:` links,
-/// handled by the `openURL` action of the surrounding view.
 struct MarkdownPreview: View {
     let text: String
 
@@ -423,7 +746,6 @@ struct MarkdownPreview: View {
             .textSelection(.enabled)
     }
 
-    /// `@docs/arch.md` → `[@docs/arch.md](artel-doc:docs/arch.md)`; relative markdown links → artel-doc: too.
     static func linkImports(_ s: String) -> String {
         var out = s
         for path in ProjectDocs.linkedPaths(in: s) {
@@ -436,7 +758,6 @@ struct MarkdownPreview: View {
         return out
     }
 
-    /// The relative path of an `artel-doc:` link, or nil for other links.
     static func docPath(_ url: URL) -> String? {
         guard url.scheme == "artel-doc" else { return nil }
         let raw = url.absoluteString.dropFirst("artel-doc:".count)
@@ -444,26 +765,19 @@ struct MarkdownPreview: View {
     }
 }
 
-/// How a markdown document is previewed (MarkdownWebView) and where its links and images resolve.
 struct MarkdownPreviewSource {
-    /// Served to the preview for relative images and diagrams; nil = none.
     var root: URL?
-    /// The document's folder relative to `root`.
     var baseDir = ""
     var documentID: String
-    /// `@path` references and root-relative links become `artel-doc:` links (task texts, CLAUDE.md).
     var linkReferences = false
     var mdx = false
     var highlight: String?
     var anchor: String?
     var emptyText = "Empty"
-    /// Link clicked, as written (`artel-doc:` for references).
     var openLink: (String) -> Void
-    /// "Ask the agent" in the context menu of a selection.
     var askAgent: ((DocsPrompt.Fragment) -> Void)?
 }
 
-/// A markdown document: always the rendered preview, the source editor while `editing`.
 struct MarkdownPane: View {
     @Binding var text: String
     var editing: Bool
@@ -477,7 +791,7 @@ struct MarkdownPane: View {
 
     var body: some View {
         if editing {
-            MarkdownTextEditor(text: $text, insertion: insertion, referencesForDrop: referencesForDrop,
+            MarkdownTextEditor(text: $text, documentID: source.documentID, insertion: insertion, referencesForDrop: referencesForDrop,
                                pasteImage: pasteImage, completion: completion, onExit: onExit, onSelection: onSelection)
         } else {
             let front = FrontMatter.parse(text)
@@ -498,12 +812,10 @@ struct MarkdownPane: View {
     }
 }
 
-/// Edit / done toggle shown above a markdown document. While editing: ⌘S saves, Esc and ⌘⏎ finish (see the editor).
 struct MarkdownEditButton: View {
     var editing: Bool
     var dirty: Bool
     var canSave = true
-    /// ⌘⏎ on "Done" (editors that don't handle it themselves, like the drawing editor).
     var doneShortcut = false
     var edit: () -> Void
     var done: () -> Void
@@ -533,7 +845,6 @@ struct MarkdownEditButton: View {
     }
 }
 
-/// VS Code-like dot for a document with unsaved changes.
 struct UnsavedDot: View {
     var body: some View {
         Circle().fill(Color.primary.opacity(0.75)).frame(width: 7, height: 7)

@@ -2,14 +2,12 @@ import ArtelCore
 import AppKit
 import SwiftUI
 
-/// What a sidebar row stands for. Selecting a row only selects it; Return or a double click opens it.
 enum SidebarItem: Hashable {
     case task(String)
     case session(String)
     case archive(String)
 }
 
-/// Context menu of a sidebar row.
 struct SidebarItemMenu: View {
     @Environment(AppModel.self) private var model
     let item: SidebarItem
@@ -100,26 +98,14 @@ struct SessionMenu: View {
 
     var body: some View {
         Button(model.state.expandedSessionID == record.id ? "Collapse" : "Expand") { model.toggleExpanded(record.id) }
-        Menu("Grid Size") {
-            ForEach(1...3, id: \.self) { n in
-                Button { model.resize(session: record.id, columnSpan: n, rowSpan: record.rowSpan) } label: {
-                    let title = "Width: \(n) \(n == 1 ? "Column" : "Columns")"
-                    if record.columnSpan == n { Label(title, systemImage: "checkmark") } else { Text(title) }
-                }
+        Menu("Split") { SplitMenuItems(record: record) }
+        if record.isTerminal {
+            Button(model.isPanel(record) ? "Stop Using as Quick Terminal" : "Use as Quick Terminal") {
+                model.toggleQuickTerminalAssignment(record)
             }
-            Divider()
-            ForEach(1...2, id: \.self) { n in
-                Button { model.resize(session: record.id, columnSpan: record.columnSpan, rowSpan: n) } label: {
-                    let title = "Height: \(n) \(n == 1 ? "Row" : "Rows")"
-                    if record.rowSpan == n { Label(title, systemImage: "checkmark") } else { Text(title) }
-                }
-            }
-            if record.columnSpan > 1 || record.rowSpan > 1 {
-                Divider()
-                Button("Reset Size") { model.resize(session: record.id, columnSpan: 1, rowSpan: 1) }
-            }
+            Menu("Terminal Profile") { TerminalProfilePicker(record: record) }
         }
-        if record.taskID == nil {
+        if record.taskID == nil && !record.isTerminal {
             Toggle("Keep in Archive", isOn: Binding(
                 get: { model.record(record.id)?.archivesNoTask ?? record.archivesNoTask },
                 set: { model.setArchivesNoTask($0, sessionID: record.id) }))
@@ -134,25 +120,36 @@ struct SessionMenu: View {
                 }
             }
         }
-        if model.status(record.id).activity == .exited {
+        if !record.isTerminal && model.status(record.id).activity == .exited {
             Button("Relaunch") { model.relaunch(record) }
         }
         Button("Open in Code Editor") {
             model.openInEditor(projectID: record.projectID, root: URL(fileURLWithPath: record.cwd))
         }
         Divider()
-        Button("Stop…", role: .destructive) { model.sessionToStop = record }
+        Button(record.isTerminal ? "Close Terminal" : "Stop…", role: .destructive) { model.requestStop(record) }
     }
 }
 
-/// "5 min", refreshed periodically.
+@MainActor
+@Observable
+final class RelativeClock {
+    static let shared = RelativeClock()
+    var now = Date()
+    private var timer: Timer?
+
+    private init() {
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.now = Date() }
+        }
+    }
+}
+
 struct SinceText: View {
     let date: Date
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 15)) { ctx in
-            Text(Self.format(ctx.date.timeIntervalSince(date)))
-        }
+        Text(Self.format(RelativeClock.shared.now.timeIntervalSince(date)))
     }
 
     static func format(_ seconds: TimeInterval) -> String {

@@ -1,6 +1,3 @@
-// Read-only renderer of .excalidraw scenes to SVG, with rough.js — the library Excalidraw itself draws with, so the
-// element seeds give the same hand-drawn strokes. Covers shapes, lines and arrows (with arrowheads), free drawing,
-// text, images and frames; editing is left to Excalidraw.
 (function () {
   'use strict';
   const NS = 'http://www.w3.org/2000/svg';
@@ -28,7 +25,6 @@
       if (Array.isArray(e.points) && e.points.length) {
         for (const [px, py] of e.points) add(e.x + px, e.y + py);
       } else {
-        // Rotation can push corners out: use the rotated box.
         const cx = e.x + e.width / 2; const cy = e.y + e.height / 2;
         const a = e.angle || 0;
         for (const [dx, dy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
@@ -222,7 +218,7 @@
           }
           default: break;
         }
-      } catch (err) { /* one broken element must not hide the rest */ }
+      } catch (err) {}
     }
     return svg;
   }

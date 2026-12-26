@@ -2,7 +2,6 @@ import Foundation
 import Testing
 @testable import ArtelCore
 
-/// Upgrading an Aide setup (the app's former name) in place.
 @Suite struct LegacyAideTests {
     func tempDir(_ prefix: String = "artel-legacy") throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString.prefix(8))")
@@ -21,7 +20,6 @@ import Testing
         #expect(LegacyAide.migrateDataDirectory(from: old, to: new))
         #expect(fm.fileExists(atPath: new.appendingPathComponent("state.json").path))
         #expect(try fm.destinationOfSymbolicLink(atPath: old.path) == "Artel")
-        // Sessions started by Aide still find their events dir through the old path.
         #expect(fm.fileExists(atPath: old.appendingPathComponent("events").path))
         #expect(!LegacyAide.migrateDataDirectory(from: old, to: new))
     }
@@ -64,7 +62,6 @@ import Testing
         let created = try TaskStore.create(project: project, title: "New", existing: TaskStore.load(project))
         #expect(created.directory.path.contains("/.aide/tasks/"))
 
-        // Once the operator moves it (git mv .aide .artel), the new folder wins.
         try FileManager.default.moveItem(at: root.appendingPathComponent(".aide"), to: root.appendingPathComponent(".artel"))
         #expect(TaskStore.dirName(project) == ".artel")
         #expect(TaskStore.load(project).count == 2)
@@ -82,7 +79,6 @@ import Testing
         #expect(text.contains("/new/artel-hook"))
         #expect(text.hasPrefix("model = \"k2\""))
         #expect(text.contains("[ui]\ntheme = \"dark\""))
-        // Both blocks present (Aide and Artel both ran): the old one is dropped.
         try (text + "\n# >>> aide\n# <<< aide\n").write(to: url, atomically: true, encoding: .utf8)
         try KimiCodeAgent.installConfig(hookBinary: "/new/artel-hook", to: url)
         #expect(!(try String(contentsOf: url, encoding: .utf8)).contains("aide"))
@@ -94,10 +90,8 @@ import Testing
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }()
 
-    /// Runs against a private TMUX_TMPDIR, never the real `aide` / `artel` servers.
     @Test(.enabled(if: tmuxBinary != nil)) func runningAideSessionsAreAdopted() throws {
         let fm = FileManager.default
-        // Short path: tmux socket paths must fit sun_path.
         let tmp = URL(fileURLWithPath: "/tmp/artel-t-\(UUID().uuidString.prefix(6))")
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
         let data = try tempDir()
@@ -110,14 +104,13 @@ import Testing
         #expect(try legacy(["new-session", "-d", "-s", "aide-ab12", "--", "sleep", "60"]).ok)
         defer { _ = try? legacy(["kill-server"]) }
 
-        // Leftovers of a migrated data dir: Aide → Artel symlink and the old hook binary.
         let artelData = data.appendingPathComponent("Artel")
         try fm.createDirectory(at: artelData.appendingPathComponent("bin"), withIntermediateDirectories: true)
         try fm.createSymbolicLink(atPath: data.appendingPathComponent("Aide").path, withDestinationPath: "Artel")
         try "old".write(to: artelData.appendingPathComponent("bin/aide-hook"), atomically: true, encoding: .utf8)
 
         let fresh = Tmux(executable: exe, configFile: URL(fileURLWithPath: "/dev/null"), environment: env)
-        #expect(LegacyAide.adoptTmuxServer(fresh, dataRoot: nil).socketName == "artel")  // dev instance: hands off
+        #expect(LegacyAide.adoptTmuxServer(fresh, dataRoot: nil).socketName == "artel")
         #expect(try legacy(["list-sessions", "-F", "#{session_name}"]).stdout == "aide-ab12\n")
 
         let tmux = LegacyAide.adoptTmuxServer(fresh, dataRoot: artelData)
@@ -125,12 +118,15 @@ import Testing
         #expect(tmux.listSessions() == ["artel-ab12"])
         #expect(tmux.hasSession("artel-ab12"))
         #expect(tmux.attachArgs("artel-ab12").starts(with: ["-L", "aide"]))
-        // Still needed by the adopted sessions.
         #expect(fm.fileExists(atPath: artelData.appendingPathComponent("bin/aide-hook").path))
-        #expect(LegacyAide.adoptTmuxServer(fresh, dataRoot: artelData).listSessions() == ["artel-ab12"])  // idempotent
+        #expect(LegacyAide.adoptTmuxServer(fresh, dataRoot: artelData).listSessions() == ["artel-ab12"])
 
-        // The old server is gone (its socket file stays, stale): back to Artel's own server, leftovers removed.
         #expect(try legacy(["kill-server"]).ok)
+        let socket = LegacyAide.tmuxSocketDirectory(environment: env) + "/" + LegacyAide.tmuxSocketName
+        let deadline = ContinuousClock.now + .seconds(1)
+        while ContinuousClock.now < deadline && HookSocket.isListening(socket) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
         let own = LegacyAide.adoptTmuxServer(fresh, dataRoot: artelData)
         #expect(own.socketName == "artel")
         #expect((try? fm.destinationOfSymbolicLink(atPath: data.appendingPathComponent("Aide").path)) == nil)

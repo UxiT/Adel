@@ -13,9 +13,7 @@
 <body>
 <div id="app"></div>
 <script type="module">
-// Excalidraw's editor for one .excalidraw file (ExcalidrawEditorView.swift). The native side calls
-// artelEditor.load(json, theme) once the page says "ready", and gets "change" messages with the file's new JSON.
-const post = (msg) => { try { window.webkit.messageHandlers.artel.postMessage(msg); } catch (e) { /* outside WKWebView */ } };
+const post = (msg) => { try { window.webkit.messageHandlers.artel.postMessage(msg); } catch (e) {} };
 window.EXCALIDRAW_ASSET_PATH = 'artel-res://local/ext/excalidraw/';
 let editor = null;
 try {

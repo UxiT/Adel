@@ -4,12 +4,12 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
 
-    /// The last opened tab, as macOS settings windows usually remember it.
     @AppStorage("settings.tab") private var tab = "general"
 
     var body: some View {
         TabView(selection: $tab) {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
+            TerminalSettingsView().tabItem { Label("Terminal", systemImage: "apple.terminal") }.tag("terminal")
             NotificationSettingsView().tabItem { Label("Notifications", systemImage: "bell") }.tag("notifications")
             FontSettingsView().tabItem { Label("Fonts", systemImage: "textformat.size") }.tag("fonts")
             LimitsSettingsView().tabItem { Label("Limits", systemImage: "gauge.with.dots.needle.50percent") }.tag("limits")
@@ -32,6 +32,9 @@ private struct GeneralSettings: View {
                 toolRow("kimi", detected: model.kimiPath, version: model.kimiVersion,
                         override: Binding(get: { model.state.settings.kimiPath ?? "" },
                                           set: { model.state.settings.kimiPath = $0.isEmpty ? nil : $0 }))
+                toolRow("codex", detected: model.codexPath, version: model.codexVersion,
+                        override: Binding(get: { model.state.settings.codexPath ?? "" },
+                                          set: { model.state.settings.codexPath = $0.isEmpty ? nil : $0 }))
                 toolRow("tmux", detected: model.tmuxPath.map { $0 + (model.usingBundledTmux ? " (built-in)" : "") },
                         version: model.tmuxVersion,
                         override: Binding(get: { model.state.settings.tmuxPath ?? "" },
@@ -58,7 +61,6 @@ private struct GeneralSettings: View {
                             get: { enabled },
                             set: { model.state.settings.setAgentEnabled(agent.agentID, $0) }))
                             .toggleStyle(.checkbox)
-                            // The last enabled agent cannot be turned off.
                             .disabled(enabled && model.state.settings.enabledAgentIDs.count == 1)
                     }
                 }
@@ -75,9 +77,6 @@ private struct GeneralSettings: View {
                 Text("The default model for each agent is on the right. A disabled agent isn't offered for new sessions and tasks, and its limits aren't shown. Sessions that are already running keep working.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("Session Grid") {
-                Toggle("Show sessions waiting for you first", isOn: $model.state.settings.waitingFirst)
-            }
             Section {
                 Toggle("Archive sessions without a task", isOn: $model.state.settings.archiveNoTaskSessions)
             } header: {
@@ -91,7 +90,7 @@ private struct GeneralSettings: View {
             } header: {
                 Text("Documentation")
             } footer: {
-                Text("Excalidraw's own editor and renderer (@excalidraw/excalidraw \(ExcalidrawAddon.version), MIT) with its fonts: draw .excalidraw diagrams right in the documentation and see them exactly as in Excalidraw. Downloaded once (~\(ExcalidrawAddon.sizeMB) MB) from Artel's GitHub releases, verified by checksum and kept in Artel's data folder. Without it, diagrams are shown by a simplified built-in renderer and can't be edited in Artel.")
+                Text("Excalidraw's own editor and renderer (@excalidraw/excalidraw \(ExcalidrawAddon.version), MIT) with its fonts: draw .excalidraw diagrams right in the documentation and see them exactly as in Excalidraw. Downloaded once (~\(ExcalidrawAddon.sizeMB) MB) from Adel's GitHub releases, verified by checksum and kept in Adel's data folder. Without it, diagrams are shown by a simplified built-in renderer and can't be edited in Adel.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -131,7 +130,7 @@ private struct NotificationSettingsView: View {
             }
             .disabled(!model.state.settings.notifications.enabled)
             Section {
-                Toggle("Notify even when Artel is active", isOn: $model.state.settings.notifications.whenActive)
+                Toggle("Notify even when Adel is active", isOn: $model.state.settings.notifications.whenActive)
                 Toggle("Sound", isOn: $model.state.settings.notifications.sound)
             }
             .disabled(!model.state.settings.notifications.enabled)
@@ -140,7 +139,6 @@ private struct NotificationSettingsView: View {
     }
 }
 
-/// Download / remove the Excalidraw editor and renderer (ExcalidrawAddon).
 struct ExcalidrawAddonRow: View {
     var compact = false
     @State private var addon = ExcalidrawAddon.shared

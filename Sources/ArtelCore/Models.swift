@@ -5,26 +5,18 @@ public struct Project: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var name: String
     public var path: String
     public var colorIndex: Int
-    /// `claude --permission-mode` for sessions of this project.
     public var permissionMode: String
-    /// Model alias or id; nil = ask / agent default.
     public var defaultModel: String?
-    /// Prefix for task ids (`ARTEL-12`).
+    public static let defaultTaskPrefix = "ADEL"
     public var taskPrefix: String
-    /// Branch task worktrees start from (and the diff is taken against); nil = the main checkout's current branch.
     public var baseBranch: String?
-    /// Commit `.artel/` (default) or keep it in `.gitignore`.
     public var storeArtelInGit: Bool
-    /// Code editor for this project (path to the .app); nil = not chosen yet.
     public var editorPath: String?
-    /// Documentation folder relative to the project ("" = the project root); nil = detect (`DocsSite.detect`).
-    /// Kept in the app's own state, never in the project: each operator points at the docs on their machine.
     public var docsFolder: String?
-    /// An emoji shown instead of the coloured letter badge; nil = the badge. Always a single emoji (`normalizedIcon`).
     public var icon: String?
 
     public init(id: UUID = UUID(), name: String, path: String, colorIndex: Int = 0,
-                permissionMode: String = "auto", defaultModel: String? = nil, taskPrefix: String = "ARTEL",
+                permissionMode: String = "auto", defaultModel: String? = nil, taskPrefix: String = Project.defaultTaskPrefix,
                 baseBranch: String? = nil, storeArtelInGit: Bool = true) {
         self.id = id
         self.name = name
@@ -55,8 +47,12 @@ public struct Project: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     public var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
-    /// The first emoji of `text` (a whole grapheme: flags, skin tones, ZWJ sequences), or nil when it doesn't
-    /// start with one. Plain digits, `#` and `*` are emoji-capable but not emoji on their own, so they don't count.
+    public func defaultModel(for agentID: String) -> String? {
+        guard let defaultModel else { return nil }
+        let owners = CodingAgents.all.filter { agent in agent.models.contains { $0.id == defaultModel } }
+        return owners.isEmpty || owners.contains { $0.agentID == agentID } ? defaultModel : nil
+    }
+
     public static func normalizedIcon(_ text: String?) -> String? {
         guard let first = text?.trimmingCharacters(in: .whitespacesAndNewlines).first else { return nil }
         let scalars = first.unicodeScalars
@@ -66,9 +62,12 @@ public struct Project: Codable, Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
-/// A slot in the workspace: one agent process living in Artel's tmux server.
+public enum SessionKind: String, Codable, Sendable {
+    case agent
+    case terminal
+}
+
 public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
-    /// Short id; also the tmux session name suffix and `ARTEL_SESSION_ID`.
     public var id: String
     public var name: String
     public var projectID: UUID
@@ -77,24 +76,18 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
     public var model: String?
     public var permissionMode: String
     public var createdAt: Date
-    /// Workspace tab the card lives in.
     public var tabID: UUID?
-    /// Number of grid cells occupied by the card.
-    public var columnSpan: Int
-    public var rowSpan: Int
-    /// The agent process exited on its own (e.g. `/exit`); don't restart it automatically.
+    public var kind: SessionKind = .agent
+    public var terminalProfileID: String?
     public var exited: Bool
-    /// Agent conversation id (Claude session id) used for `--resume`; updated from hook events.
     public var conversationID: String?
-    /// Task this session works on (task id inside `projectID`), if any.
     public var taskID: String?
-    /// Without a task: keep the archive in `.artel/no-task/` (events and transcript copies).
     public var archivesNoTask: Bool = true
 
     public init(id: String = SessionRecord.newID(), name: String, projectID: UUID, cwd: String,
                 agentID: String = ClaudeCodeAgent.id, model: String?, permissionMode: String,
-                createdAt: Date = Date(), tabID: UUID? = nil, columnSpan: Int = 1, rowSpan: Int = 1,
-                exited: Bool = false, conversationID: String? = nil) {
+                createdAt: Date = Date(), tabID: UUID? = nil, kind: SessionKind = .agent,
+                exited: Bool = false, conversationID: String? = nil, terminalProfileID: String? = nil) {
         self.id = id
         self.name = name
         self.projectID = projectID
@@ -104,13 +97,14 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.permissionMode = permissionMode
         self.createdAt = createdAt
         self.tabID = tabID
-        self.columnSpan = max(1, columnSpan)
-        self.rowSpan = max(1, rowSpan)
+        self.kind = kind
+        self.terminalProfileID = terminalProfileID
         self.exited = exited
         self.conversationID = conversationID
     }
 
     public var tmuxName: String { Tmux.sessionPrefix + id }
+    public var isTerminal: Bool { kind == .terminal }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -123,8 +117,8 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
         permissionMode = try c.decodeIfPresent(String.self, forKey: .permissionMode) ?? "auto"
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         tabID = try c.decodeIfPresent(UUID.self, forKey: .tabID)
-        columnSpan = max(1, try c.decodeIfPresent(Int.self, forKey: .columnSpan) ?? 1)
-        rowSpan = max(1, try c.decodeIfPresent(Int.self, forKey: .rowSpan) ?? 1)
+        kind = try c.decodeIfPresent(SessionKind.self, forKey: .kind) ?? .agent
+        terminalProfileID = try c.decodeIfPresent(String.self, forKey: .terminalProfileID)
         exited = try c.decodeIfPresent(Bool.self, forKey: .exited) ?? false
         conversationID = try c.decodeIfPresent(String.self, forKey: .conversationID)
         taskID = try c.decodeIfPresent(String.self, forKey: .taskID)
@@ -137,14 +131,17 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
 }
 
 public struct WorkspaceTab: Codable, Identifiable, Equatable, Hashable, Sendable {
-    /// The first tab's name before the UI was English.
     static let legacyDefaultTitle = "\u{0421}\u{0435}\u{0441}\u{0441}\u{0438}\u{0438}"
 
     public var id: UUID
     public var title: String
-    public init(id: UUID = UUID(), title: String) {
+    public var layout: PaneLayout?
+    public var terminalPanel: TerminalPanel?
+
+    public init(id: UUID = UUID(), title: String, layout: PaneLayout? = nil) {
         self.id = id
         self.title = title
+        self.layout = layout
     }
 }
 
@@ -154,7 +151,6 @@ public struct NotificationSettings: Codable, Equatable, Sendable {
     public var waitingPermission = true
     public var finished = true
     public var error = true
-    /// Notify even when Artel is the frontmost app.
     public var whenActive = false
     public var sound = true
 
@@ -185,31 +181,27 @@ public struct NotificationSettings: Codable, Equatable, Sendable {
 }
 
 public struct AppSettings: Codable, Equatable, Sendable {
-    /// Explicit paths; nil = auto-detect.
     public var claudePath: String?
     public var kimiPath: String?
+    public var codexPath: String?
     public var tmuxPath: String?
-    /// Use the tmux shipped inside Artel even when a system tmux exists.
     public var preferBundledTmux = false
-    /// Agent for new sessions and tasks; nil = Claude Code.
     public var defaultAgentID: String?
-    /// Agents turned off in settings: not offered for new sessions/tasks, their limits are hidden.
-    /// Stored as the disabled set so newly added agents are on by default.
     public var disabledAgents: Set<String> = []
-    /// Default model per agent id (LaunchSpec model values, e.g. "opus" / "kimi-code/k3").
     public var defaultModels: [String: String] = [:]
     public var notifications = NotificationSettings()
-    /// Move sessions that need the operator to the front of the grid.
-    public var waitingFirst = false
-    /// Default for new sessions without a task: archive them in `.artel/no-task/`.
     public var archiveNoTaskSessions = true
     public var limits = LimitSettings()
-    /// Fonts of the text areas (terminal, editor, preview, code).
     public var fonts = FontSettings()
-    /// Body of a new task; nil = built-in template.
+    public var terminalProfiles = TerminalProfiles()
+    public var ghosttyUseUserConfig = false
+    public var agentThemeName: String?
+    public var terminalCopyOnSelect = false
+    public var terminalDimInactivePanes = true
+    public var terminalVisualBell = true
     public var taskTemplate: String?
-    /// Frame of the agent's first prompt (PromptTemplate syntax); nil = built-in.
     public var promptFrame: String?
+    public var trustedProjectAgents: Set<String> = []
 
     public init() {}
 
@@ -217,21 +209,26 @@ public struct AppSettings: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         claudePath = try c.decodeIfPresent(String.self, forKey: .claudePath)
         kimiPath = try c.decodeIfPresent(String.self, forKey: .kimiPath)
+        codexPath = try c.decodeIfPresent(String.self, forKey: .codexPath)
         tmuxPath = try c.decodeIfPresent(String.self, forKey: .tmuxPath)
         preferBundledTmux = try c.decodeIfPresent(Bool.self, forKey: .preferBundledTmux) ?? false
         defaultAgentID = try c.decodeIfPresent(String.self, forKey: .defaultAgentID)
         disabledAgents = try c.decodeIfPresent(Set<String>.self, forKey: .disabledAgents) ?? []
         defaultModels = try c.decodeIfPresent([String: String].self, forKey: .defaultModels) ?? [:]
         notifications = try c.decodeIfPresent(NotificationSettings.self, forKey: .notifications) ?? NotificationSettings()
-        waitingFirst = try c.decodeIfPresent(Bool.self, forKey: .waitingFirst) ?? false
         archiveNoTaskSessions = try c.decodeIfPresent(Bool.self, forKey: .archiveNoTaskSessions) ?? true
         limits = try c.decodeIfPresent(LimitSettings.self, forKey: .limits) ?? LimitSettings()
         fonts = try c.decodeIfPresent(FontSettings.self, forKey: .fonts) ?? FontSettings()
+        terminalProfiles = try c.decodeIfPresent(TerminalProfiles.self, forKey: .terminalProfiles) ?? TerminalProfiles()
+        ghosttyUseUserConfig = try c.decodeIfPresent(Bool.self, forKey: .ghosttyUseUserConfig) ?? false
+        agentThemeName = try c.decodeIfPresent(String.self, forKey: .agentThemeName)
+        terminalCopyOnSelect = try c.decodeIfPresent(Bool.self, forKey: .terminalCopyOnSelect) ?? false
+        terminalDimInactivePanes = try c.decodeIfPresent(Bool.self, forKey: .terminalDimInactivePanes) ?? true
+        terminalVisualBell = try c.decodeIfPresent(Bool.self, forKey: .terminalVisualBell) ?? true
         taskTemplate = try c.decodeIfPresent(String.self, forKey: .taskTemplate)
         promptFrame = try c.decodeIfPresent(String.self, forKey: .promptFrame)
-        // A frame written for the removed plan/review workflow refers to aide-mcp tools: fall back to the built-in one.
+        trustedProjectAgents = try c.decodeIfPresent(Set<String>.self, forKey: .trustedProjectAgents) ?? []
         if let frame = promptFrame, PromptTemplate.isObsolete(frame) { promptFrame = nil }
-        // Migration: the old single defaultModel always belonged to Claude Code.
         if defaultModels.isEmpty, let legacy = try c.decodeIfPresent(String.self, forKey: .defaultModel) {
             defaultModels[ClaudeCodeAgent.id] = legacy
         }
@@ -241,24 +238,32 @@ public struct AppSettings: Codable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encodeIfPresent(claudePath, forKey: .claudePath)
         try c.encodeIfPresent(kimiPath, forKey: .kimiPath)
+        try c.encodeIfPresent(codexPath, forKey: .codexPath)
         try c.encodeIfPresent(tmuxPath, forKey: .tmuxPath)
         try c.encode(preferBundledTmux, forKey: .preferBundledTmux)
         try c.encodeIfPresent(defaultAgentID, forKey: .defaultAgentID)
         try c.encode(disabledAgents, forKey: .disabledAgents)
         try c.encode(defaultModels, forKey: .defaultModels)
         try c.encode(notifications, forKey: .notifications)
-        try c.encode(waitingFirst, forKey: .waitingFirst)
         try c.encode(archiveNoTaskSessions, forKey: .archiveNoTaskSessions)
         try c.encode(limits, forKey: .limits)
         try c.encode(fonts, forKey: .fonts)
+        try c.encode(terminalProfiles, forKey: .terminalProfiles)
+        try c.encode(ghosttyUseUserConfig, forKey: .ghosttyUseUserConfig)
+        try c.encodeIfPresent(agentThemeName, forKey: .agentThemeName)
+        try c.encode(terminalCopyOnSelect, forKey: .terminalCopyOnSelect)
+        try c.encode(terminalDimInactivePanes, forKey: .terminalDimInactivePanes)
+        try c.encode(terminalVisualBell, forKey: .terminalVisualBell)
         try c.encodeIfPresent(taskTemplate, forKey: .taskTemplate)
         try c.encodeIfPresent(promptFrame, forKey: .promptFrame)
+        try c.encode(trustedProjectAgents, forKey: .trustedProjectAgents)
     }
 
     enum CodingKeys: String, CodingKey {
-        case claudePath, kimiPath, tmuxPath, preferBundledTmux, defaultAgentID, disabledAgents, defaultModels
-        case notifications, waitingFirst, archiveNoTaskSessions, limits, fonts, taskTemplate, promptFrame
-        /// Legacy single model field (Claude Code); migrated into `defaultModels` on decode.
+        case claudePath, kimiPath, codexPath, tmuxPath, preferBundledTmux, defaultAgentID, disabledAgents, defaultModels
+        case notifications, archiveNoTaskSessions, limits, fonts, terminalProfiles, ghosttyUseUserConfig, agentThemeName
+        case terminalCopyOnSelect, terminalDimInactivePanes, terminalVisualBell
+        case taskTemplate, promptFrame, trustedProjectAgents
         case defaultModel
     }
 
@@ -266,19 +271,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         enabledAgentIDs.contains(agentID)
     }
 
-    /// Enabled agents in registry order; never empty (all disabled = the first one stays usable).
     public var enabledAgentIDs: [String] {
         let ids = CodingAgents.all.map(\.agentID).filter { !disabledAgents.contains($0) }
         return ids.isEmpty ? [ClaudeCodeAgent.id] : ids
     }
 
-    /// The agent for new sessions and tasks: the chosen default if it is enabled, else the first enabled one.
     public var effectiveDefaultAgentID: String {
         let chosen = defaultAgentID ?? ClaudeCodeAgent.id
         return enabledAgentIDs.contains(chosen) ? chosen : enabledAgentIDs[0]
     }
 
-    /// Turns an agent on or off; the last enabled agent cannot be turned off.
     public mutating func setAgentEnabled(_ agentID: String, _ enabled: Bool) {
         if enabled {
             disabledAgents.remove(agentID)
@@ -287,14 +289,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         }
     }
 
-    /// The default model for an agent (nil = the agent's own default / ask at launch).
     public func defaultModel(for agentID: String?) -> String? {
         defaultModels[agentID ?? ClaudeCodeAgent.id]
     }
 }
 
-/// Subscription limits bar (docs/SPEC.md §4.7).
-/// A font for one kind of text area: family name (nil = system font) and size in points.
 public struct FontChoice: Codable, Equatable, Sendable {
     public static let sizeRange: ClosedRange<Double> = 8...32
 
@@ -316,17 +315,12 @@ public struct FontChoice: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case family, size }
 }
 
-/// Fonts of every kind of text area in the app.
 public struct FontSettings: Codable, Equatable, Sendable {
     public static let defaults = FontSettings()
 
-    /// Session terminals and installer terminals (monospaced).
     public var terminal = FontChoice(size: 12)
-    /// Markdown source: task text, prompts, project docs, templates.
     public var editor = FontChoice(size: 13)
-    /// Rendered markdown.
     public var preview = FontChoice(size: 13)
-    /// Code and file contents: diffs, file viewer, code inside the editor (monospaced).
     public var code = FontChoice(size: 12)
 
     public init() {}
@@ -344,15 +338,15 @@ public struct FontSettings: Codable, Equatable, Sendable {
 }
 
 public struct LimitSettings: Codable, Equatable, Sendable {
-    public static let defaultVisibleAgents: Set<String> = [ClaudeCodeAgent.id, KimiCodeAgent.id]
+    public static let agentIDs = [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id]
+    public static let defaultVisibleAgents = Set(agentIDs)
 
     public var enabled = true
     public var intervalMinutes = 1
     public var alerts = true
-    /// Alert when less than this share of a window is left.
     public var thresholdRemaining = 15
-    /// Agents whose limits appear in the shared status-bar segment.
     public var visibleAgents = defaultVisibleAgents
+    private var knownAgents = defaultVisibleAgents
 
     public init() {}
 
@@ -362,7 +356,10 @@ public struct LimitSettings: Codable, Equatable, Sendable {
         intervalMinutes = try c.decodeIfPresent(Int.self, forKey: .intervalMinutes) ?? 1
         alerts = try c.decodeIfPresent(Bool.self, forKey: .alerts) ?? true
         thresholdRemaining = try c.decodeIfPresent(Int.self, forKey: .thresholdRemaining) ?? 15
-        visibleAgents = try c.decodeIfPresent(Set<String>.self, forKey: .visibleAgents) ?? Self.defaultVisibleAgents
+        if let visible = try c.decodeIfPresent(Set<String>.self, forKey: .visibleAgents) {
+            let known = try c.decodeIfPresent(Set<String>.self, forKey: .knownAgents) ?? [ClaudeCodeAgent.id, KimiCodeAgent.id]
+            visibleAgents = visible.union(Self.defaultVisibleAgents.subtracting(known))
+        }
     }
 
     public func shows(_ agentID: String) -> Bool {
@@ -378,27 +375,48 @@ public struct LimitSettings: Codable, Equatable, Sendable {
     }
 }
 
-/// Settings reused when the operator quickly opens another session.
 public struct SessionLaunchSettings: Codable, Equatable, Sendable {
     public var projectID: UUID
     public var agentID: String
     public var model: String?
     public var permissionMode: String
+    public var kind: SessionKind
+    public var terminalProfileID: String?
 
-    public init(projectID: UUID, agentID: String, model: String?, permissionMode: String) {
+    public init(projectID: UUID, agentID: String, model: String?, permissionMode: String,
+                kind: SessionKind = .agent, terminalProfileID: String? = nil) {
         self.projectID = projectID
         self.agentID = agentID
         self.model = model
         self.permissionMode = permissionMode
+        self.kind = kind
+        self.terminalProfileID = terminalProfileID
     }
 
     public init(_ record: SessionRecord) {
         self.init(projectID: record.projectID, agentID: record.agentID,
-                  model: record.model, permissionMode: record.permissionMode)
+                  model: record.model, permissionMode: record.permissionMode, kind: record.kind,
+                  terminalProfileID: record.terminalProfileID)
+    }
+
+    public static func terminal(projectID: UUID, profileID: String? = nil) -> SessionLaunchSettings {
+        SessionLaunchSettings(projectID: projectID, agentID: ClaudeCodeAgent.id, model: nil, permissionMode: "",
+                              kind: .terminal, terminalProfileID: profileID)
+    }
+
+    public var isTerminal: Bool { kind == .terminal }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        projectID = try c.decode(UUID.self, forKey: .projectID)
+        agentID = try c.decode(String.self, forKey: .agentID)
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+        permissionMode = try c.decode(String.self, forKey: .permissionMode)
+        kind = try c.decodeIfPresent(SessionKind.self, forKey: .kind) ?? .agent
+        terminalProfileID = try c.decodeIfPresent(String.self, forKey: .terminalProfileID)
     }
 }
 
-/// Everything Artel persists in `state.json`.
 public struct AppState: Codable, Equatable, Sendable {
     public var projects: [Project] = []
     public var sessions: [SessionRecord] = []
@@ -411,13 +429,11 @@ public struct AppState: Codable, Equatable, Sendable {
     public init() {}
 
     public init(from decoder: Decoder) throws {
-        // Tolerate missing keys so older state files keep loading as the app grows.
         let c = try decoder.container(keyedBy: CodingKeys.self)
         projects = try c.decodeIfPresent([Project].self, forKey: .projects) ?? []
         sessions = try c.decodeIfPresent([SessionRecord].self, forKey: .sessions) ?? []
         tabs = try c.decodeIfPresent([WorkspaceTab].self, forKey: .tabs) ?? [WorkspaceTab(title: "Sessions")]
         if tabs.isEmpty { tabs = [WorkspaceTab(title: "Sessions")] }
-        // The default tab of the Russian UI gets the English default name.
         for i in tabs.indices where tabs[i].title == WorkspaceTab.legacyDefaultTitle { tabs[i].title = "Sessions" }
         selectedTabID = try c.decodeIfPresent(UUID.self, forKey: .selectedTabID)
         expandedSessionID = try c.decodeIfPresent(String.self, forKey: .expandedSessionID)
@@ -430,7 +446,6 @@ public struct AppState: Codable, Equatable, Sendable {
         do {
             return try JSONDecoder.artel.decode(AppState.self, from: data)
         } catch {
-            // Never silently overwrite an unreadable state file: keep a copy next to it.
             let backup = url.deletingPathExtension()
                 .appendingPathExtension("broken-\(Int(Date().timeIntervalSince1970)).json")
             try? FileManager.default.copyItem(at: url, to: backup)

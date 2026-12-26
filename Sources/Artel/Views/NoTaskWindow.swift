@@ -2,7 +2,6 @@ import ArtelCore
 import AppKit
 import SwiftUI
 
-/// Read-only overview of an archived session that was started without a task.
 struct NoTaskWindow: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismissWindow) private var dismissWindow
@@ -10,6 +9,7 @@ struct NoTaskWindow: View {
     @State private var events: [HookEvent] = []
     @State private var files: [URL] = []
     @State private var selectedFile: URL?
+    @State private var loadGeneration = 0
 
     var body: some View {
         Group {
@@ -153,9 +153,21 @@ struct NoTaskWindow: View {
     }
 
     private func load(_ archive: ArtelTask) {
-        events = NoTaskStore.events(for: archive)
-        files = NoTaskStore.files(for: archive)
-        selectedFile = files.first { $0.lastPathComponent == "task.md" } ?? files.first
+        loadGeneration += 1
+        let generation = loadGeneration
+        Task {
+            let loaded = await Task.detached(priority: .userInitiated) { () -> ([HookEvent], [URL]) in
+                let loadedEvents = NoTaskStore.events(for: archive)
+                let loadedFiles = NoTaskStore.files(for: archive)
+                return (loadedEvents, loadedFiles)
+            }.value
+            guard generation == loadGeneration else { return }
+            events = loaded.0
+            files = loaded.1
+            if selectedFile == nil || !loaded.1.contains(where: { $0 == selectedFile }) {
+                selectedFile = loaded.1.first { $0.lastPathComponent == "task.md" } ?? loaded.1.first
+            }
+        }
     }
 
     private func relativePath(_ url: URL, archive: ArtelTask) -> String {
@@ -167,6 +179,7 @@ private struct NoTaskFilePreview: View {
     let url: URL?
     @State private var content = ""
     @State private var truncated = false
+    @State private var loadGeneration = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -188,16 +201,17 @@ private struct NoTaskFilePreview: View {
                 Text("Select a file above").foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if truncated {
-                            Text("Showing the first 1 MB of the file. Open it in another app to see all of it.")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                        Text(content).font(AppFonts.shared.settings.code.font(monospaced: true)).textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    if truncated {
+                        Text("Showing the first 1 MB of the file. Open it in another app to see all of it.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 8)
+                            .padding(.bottom, 4)
                     }
-                    .padding(12)
+                    ReadOnlyLogTextView(text: content, font: AppFonts.shared.settings.code)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -206,20 +220,91 @@ private struct NoTaskFilePreview: View {
     }
 
     private func load() {
+        loadGeneration += 1
+        let generation = loadGeneration
         content = ""
         truncated = false
         guard let url else { return }
-        let limit = 1_000_000
-        let handle = try? FileHandle(forReadingFrom: url)
-        let data = handle?.readData(ofLength: limit) ?? Data()
-        try? handle?.close()
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-        truncated = size > UInt64(limit)
-        content = String(data: data, encoding: .utf8) ?? "Text preview isn't available. Open the file in another app."
-        // task.md of an archive: its frontmatter (status: done etc.) is bookkeeping, show the text.
-        if url.lastPathComponent == "task.md", content.hasPrefix("---\n"),
-           let end = content.range(of: "\n---\n", range: content.index(content.startIndex, offsetBy: 4)..<content.endIndex) {
-            content = String(content[end.upperBound...]).trimmingCharacters(in: .newlines)
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> (String, Bool) in
+                let limit = 1_000_000
+                let handle = try? FileHandle(forReadingFrom: url)
+                let data = handle?.readData(ofLength: limit) ?? Data()
+                try? handle?.close()
+                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                let isTruncated = size > UInt64(limit)
+                var text = String(data: data, encoding: .utf8)
+                    ?? "Text preview isn't available. Open the file in another app."
+                if url.lastPathComponent == "task.md", text.hasPrefix("---\n"),
+                   let end = text.range(of: "\n---\n", range: text.index(text.startIndex, offsetBy: 4)..<text.endIndex) {
+                    text = String(text[end.upperBound...]).trimmingCharacters(in: .newlines)
+                }
+                return (text, isTruncated)
+            }.value
+            guard generation == loadGeneration else { return }
+            content = result.0
+            truncated = result.1
+        }
+    }
+}
+
+private struct ReadOnlyLogTextView: NSViewRepresentable {
+    let text: String
+    let font: FontChoice
+
+    final class Coordinator {
+        var lastText: String?
+        var lastFont: FontChoice?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 160))
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.hasHorizontalScroller = false
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        if let tv = scroll.documentView as? NSTextView {
+            tv.drawsBackground = false
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.isRichText = false
+            tv.importsGraphics = false
+            tv.usesFindBar = true
+            tv.isIncrementalSearchingEnabled = true
+            tv.isAutomaticLinkDetectionEnabled = false
+            tv.isAutomaticDataDetectionEnabled = false
+            tv.isAutomaticTextReplacementEnabled = false
+            tv.isAutomaticQuoteSubstitutionEnabled = false
+            tv.isAutomaticDashSubstitutionEnabled = false
+            tv.isContinuousSpellCheckingEnabled = false
+            tv.isGrammarCheckingEnabled = false
+            tv.layoutManager?.allowsNonContiguousLayout = true
+            tv.textContainerInset = NSSize(width: 12, height: 12)
+            tv.textContainer?.lineFragmentPadding = 0
+            tv.textColor = .textColor
+            tv.font = font.nsFont(monospaced: true)
+            tv.string = text
+        }
+        context.coordinator.lastText = text
+        context.coordinator.lastFont = font
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let tv = scroll.documentView as? NSTextView else { return }
+        if context.coordinator.lastFont != font {
+            tv.font = font.nsFont(monospaced: true)
+            context.coordinator.lastFont = font
+        }
+        if context.coordinator.lastText != text {
+            tv.string = text
+            tv.scrollToBeginningOfDocument(nil)
+            context.coordinator.lastText = text
         }
     }
 }

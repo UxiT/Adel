@@ -1,9 +1,5 @@
 import Foundation
 
-/// A Claude Code hook event, reduced to the fields Artel needs.
-///
-/// The hook binary builds it from the raw hook JSON (which can contain whole file
-/// contents in `tool_input` / `tool_response`) so events stay small on disk and on the wire.
 public struct HookEvent: Codable, Equatable, Sendable {
     public var artelSessionID: String
     public var timestamp: Date
@@ -14,21 +10,21 @@ public struct HookEvent: Codable, Equatable, Sendable {
     public var notificationType: String?
     public var message: String?
     public var toolName: String?
-    /// Short human-readable summary of the tool call (command, file path, question…).
     public var toolSummary: String?
     public var prompt: String?
     public var lastAssistantMessage: String?
-    /// `source` for SessionStart, `reason` for SessionEnd.
     public var source: String?
-    /// Hook sender: "kimi_code_cli" for Kimi Code, absent for Claude Code.
     public var clientType: String?
+    public var permissionMode: String?
+    public var isSubagent: Bool?
 
     public init(
         artelSessionID: String, timestamp: Date = Date(), name: String,
         claudeSessionID: String? = nil, transcriptPath: String? = nil, cwd: String? = nil,
         notificationType: String? = nil, message: String? = nil, toolName: String? = nil,
         toolSummary: String? = nil, prompt: String? = nil, lastAssistantMessage: String? = nil,
-        source: String? = nil, clientType: String? = nil
+        source: String? = nil, clientType: String? = nil,
+        permissionMode: String? = nil, isSubagent: Bool? = nil
     ) {
         self.artelSessionID = artelSessionID
         self.timestamp = timestamp
@@ -44,9 +40,10 @@ public struct HookEvent: Codable, Equatable, Sendable {
         self.lastAssistantMessage = lastAssistantMessage
         self.source = source
         self.clientType = clientType
+        self.permissionMode = permissionMode
+        self.isSubagent = isSubagent
     }
 
-    /// Builds an event from the raw JSON a Claude Code or Kimi Code hook writes to the hook's stdin.
     public static func fromRawHookInput(_ data: Data, artelSessionID: String, now: Date = Date()) -> HookEvent? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let name = obj["hook_event_name"] as? String else { return nil }
@@ -66,31 +63,55 @@ public struct HookEvent: Codable, Equatable, Sendable {
             prompt: (obj["prompt"] as? String).map { truncate($0, 500) },
             lastAssistantMessage: (obj["last_assistant_message"] as? String).map { truncate($0, 2000) },
             source: (obj["source"] as? String) ?? (obj["reason"] as? String),
-            clientType: obj["client_type"] as? String
+            clientType: obj["client_type"] as? String,
+            permissionMode: obj["permission_mode"] as? String,
+            isSubagent: (obj["agent_id"] as? String).flatMap { $0.isEmpty ? nil : true }
         )
+    }
+
+    static func asksUser(_ tool: String?) -> Bool {
+        tool == "AskUserQuestion" || tool == "request_user_input"
     }
 
     static func summarizeTool(_ tool: String, input: [String: Any]?) -> String? {
         guard let input else { return nil }
-        if tool == "AskUserQuestion" {
-            // { questions: [{ question: "...", options: [...] }] }
+        if asksUser(tool) {
             if let questions = input["questions"] as? [[String: Any]] {
-                let texts = questions.compactMap { $0["question"] as? String }
-                if !texts.isEmpty { return truncate(texts.joined(separator: "\n"), 500) }
+                var joined = ""
+                var hasAny = false
+                for item in questions {
+                    guard let q = item["question"] as? String else { continue }
+                    if hasAny { joined.append("\n") }
+                    hasAny = true
+                    let remaining = 501 - joined.count
+                    if remaining <= 0 { break }
+                    if let cut = q.index(q.startIndex, offsetBy: remaining, limitedBy: q.endIndex) {
+                        joined.append(contentsOf: q[..<cut])
+                        break
+                    } else {
+                        joined.append(q)
+                    }
+                }
+                if hasAny { return truncate(joined, 500) }
             }
             if let q = input["question"] as? String { return truncate(q, 500) }
             return nil
         }
-        for key in ["command", "file_path", "path", "pattern", "url", "description", "prompt"] {
+        for key in ["command", "cmd", "file_path", "path", "pattern", "url", "description", "prompt"] {
             if let value = input[key] as? String, !value.isEmpty {
-                return truncate(value.replacingOccurrences(of: "\n", with: " "), 200)
+                return truncate(value, 200).replacingOccurrences(of: "\n", with: " ")
             }
         }
         return nil
     }
 
     static func truncate(_ s: String, _ max: Int) -> String {
-        s.count <= max ? s : String(s.prefix(max)) + "…"
+        guard max >= 0 else { return "…" }
+        guard let cutoff = s.index(s.startIndex, offsetBy: max, limitedBy: s.endIndex),
+              cutoff < s.endIndex else {
+            return s
+        }
+        return String(s[..<cutoff]) + "…"
     }
 }
 

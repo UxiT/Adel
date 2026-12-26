@@ -1,7 +1,7 @@
 #!/bin/zsh
-# Run unit tests with Command Line Tools only (no Xcode): point SwiftPM at the CLT copy of swift-testing.
 set -e
 cd "$(dirname "$0")/.."
+python3 -I scripts/check-comments.py
 DEV=$(xcode-select -p)
 if [[ "$DEV" == *CommandLineTools* ]]; then
   F="$DEV/Library/Developer/Frameworks"; L="$DEV/Library/Developer/usr/lib"

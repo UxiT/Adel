@@ -22,7 +22,7 @@ import Testing
         try fm.createDirectory(at: root.appendingPathComponent("docs/sub"), withIntermediateDirectories: true)
         try fm.createDirectory(at: root.appendingPathComponent(".claude/rules"), withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: root) }
-        try "# P\n## Описание\nx\n@docs/arch.md @docs/missing.md".write(to: root.appendingPathComponent("CLAUDE.md"), atomically: true, encoding: .utf8)
+        try "# P\n## Description\nx\n@docs/arch.md @docs/missing.md".write(to: root.appendingPathComponent("CLAUDE.md"), atomically: true, encoding: .utf8)
         try "see @docs/deep.md".write(to: root.appendingPathComponent("docs/arch.md"), atomically: true, encoding: .utf8)
         try "x".write(to: root.appendingPathComponent("docs/deep.md"), atomically: true, encoding: .utf8)
         for f in [ "docs/sub/api.md", ".claude/rules/style.md", "AGENTS.md"] {
@@ -36,10 +36,9 @@ import Testing
     }
 
     @Test func linkInsertsIntoSpecSection() {
-        let withSection = "# P\n\n## Спеки\n- @docs/a.md\n\n## Команды\nmake"
-        #expect(ProjectDocs.link("docs/b.md", into: withSection) == "# P\n\n## Спеки\n- @docs/a.md\n- @docs/b.md\n\n## Команды\nmake")
+        let withSection = "# P\n\n## Specs\n- @docs/a.md\n\n## Commands\nmake"
+        #expect(ProjectDocs.link("docs/b.md", into: withSection) == "# P\n\n## Specs\n- @docs/a.md\n- @docs/b.md\n\n## Commands\nmake")
         #expect(ProjectDocs.link("docs/b.md", into: "# P\n") == "# P\n\n## Specs\n- @docs/b.md\n")
-        // An English Specs section is found too; "Docker" is not a docs heading.
         #expect(ProjectDocs.link("docs/b.md", into: "# P\n\n## Specs\n- @docs/a.md\n\n## Docker\nx")
                 == "# P\n\n## Specs\n- @docs/a.md\n- @docs/b.md\n\n## Docker\nx")
         #expect(ProjectDocs.link("docs/a.md", into: withSection) == withSection)

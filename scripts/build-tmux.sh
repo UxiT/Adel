@@ -1,7 +1,4 @@
 #!/bin/zsh
-# Builds a self-contained arm64 tmux for the app bundle: static libevent, system ncurses.
-# Output: build/vendor/tmux and the licenses of tmux and libevent in build/vendor/licenses/
-# (cached; delete build/vendor to rebuild).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -20,7 +17,7 @@ PREFIX=$WORK/prefix
 export CFLAGS="-arch arm64 -mmacosx-version-min=14.0 -O2"
 export LDFLAGS="-arch arm64 -mmacosx-version-min=14.0"
 
-fetch() {  # url sha256 file
+fetch() {
   curl -sSLf -o "$WORK/$3" "$1"
   echo "$2  $WORK/$3" | shasum -a 256 -c - >/dev/null || { echo "checksum mismatch: $3" >&2; exit 1; }
 }
@@ -47,7 +44,6 @@ echo "Building tmux…"
 mkdir -p "$(dirname $OUT)"
 cp "$WORK/src/tmux-$TMUX_VERSION/tmux" "$OUT"
 strip "$OUT"
-# Shipped inside the app next to the other third-party licenses (see build-app.sh).
 mkdir -p $LICENSES
 cp "$WORK/src/tmux-$TMUX_VERSION/COPYING" $LICENSES/tmux.txt
 cp "$WORK/src/libevent-$LIBEVENT_VERSION/LICENSE" $LICENSES/libevent.txt

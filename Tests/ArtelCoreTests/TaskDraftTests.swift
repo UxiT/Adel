@@ -30,7 +30,7 @@ import Testing
         e.model = "haiku"
         e.switchProject(to: b, from: a)
         #expect(e.projectID == b.id)
-        #expect(e.model == "haiku")  // changed by the operator: kept
+        #expect(e.model == "haiku")
     }
 
     @Test func switchingToSameProjectChangesNothing() {

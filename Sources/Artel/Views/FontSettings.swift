@@ -1,14 +1,13 @@
 import ArtelCore
 import SwiftUI
 
-/// Settings → "Fonts": family and size for each kind of text area.
 struct FontSettingsView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         @Bindable var model = model
         Form {
-            FontRow(title: "Session Terminal", note: "Agent sessions and setup windows.",
+            FontRow(title: "Session Terminal", note: "Agent sessions, setup windows and terminal profiles without a custom font.",
                     choice: $model.state.settings.fonts.terminal, monospaced: true,
                     defaultSize: FontSettings.defaults.terminal.size)
             FontRow(title: "Text Editor", note: "Task text, prompts, project documents, templates.",
@@ -36,26 +35,9 @@ private struct FontRow: View {
     let monospaced: Bool
     let defaultSize: Double
 
-    private var families: [String] { monospaced ? FontFamilies.monospaced : FontFamilies.all }
-
     var body: some View {
         Section {
-            Picker("Font", selection: $choice.family) {
-                Text(monospaced ? "System Monospaced" : "System").tag(String?.none)
-                Divider()
-                // Keep a family that is no longer installed selectable, so the picker isn't blank.
-                if let f = choice.family, !families.contains(f) {
-                    Text("\(f) (not installed)").tag(Optional(f))
-                }
-                ForEach(families, id: \.self) { Text($0).tag(Optional($0)) }
-            }
-            Stepper(value: $choice.size, in: FontChoice.sizeRange, step: 1) {
-                HStack {
-                    Text("Size")
-                    Spacer()
-                    Text("\(Int(choice.size)) pt").monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
+            FontControls(choice: $choice, monospaced: monospaced)
             Text(monospaced ? "Claude Code ⌥ Kimi — 0123 {}[]" : "The quick brown fox jumps over the lazy dog")
                 .font(choice.font(monospaced: monospaced))
                 .lineLimit(1)
@@ -73,6 +55,31 @@ private struct FontRow: View {
             }
         } footer: {
             Text(note).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct FontControls: View {
+    @Binding var choice: FontChoice
+    let monospaced: Bool
+
+    private var families: [String] { monospaced ? FontFamilies.monospaced : FontFamilies.all }
+
+    var body: some View {
+        Picker("Font", selection: $choice.family) {
+            Text(monospaced ? "System Monospaced" : "System").tag(String?.none)
+            Divider()
+            if let f = choice.family, !families.contains(f) {
+                Text("\(f) (not installed)").tag(Optional(f))
+            }
+            ForEach(families, id: \.self) { Text($0).tag(Optional($0)) }
+        }
+        Stepper(value: $choice.size, in: FontChoice.sizeRange, step: 1) {
+            HStack {
+                Text("Size")
+                Spacer()
+                Text("\(Int(choice.size)) pt").monospacedDigit().foregroundStyle(.secondary)
+            }
         }
     }
 }

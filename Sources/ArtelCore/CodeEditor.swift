@@ -1,8 +1,6 @@
 import Foundation
 
-/// Which JetBrains IDE fits a project, judged by marker files in its root.
 public enum JetBrainsIDE {
-    /// Bundle ids of JetBrains apps that are code editors (Toolbox, DataGrip, Space… are not).
     public static let codeEditors: [String: String] = [
         "com.jetbrains.intellij": "IntelliJ IDEA",
         "com.jetbrains.intellij.ce": "IntelliJ IDEA CE",
@@ -20,7 +18,6 @@ public enum JetBrainsIDE {
 
     public static func isCodeEditor(_ bundleID: String) -> Bool { codeEditors[bundleID] != nil }
 
-    /// Marker file → preferred IDEs, most specific first.
     static let markers: [(files: [String], ides: [String])] = [
         (["go.mod", "go.work"], ["com.jetbrains.goland"]),
         (["Cargo.toml"], ["com.jetbrains.rustrover", "com.jetbrains.CLion"]),
@@ -32,8 +29,6 @@ public enum JetBrainsIDE {
         (["package.json", "tsconfig.json", "deno.json"], ["com.jetbrains.WebStorm"]),
     ]
 
-    /// IDEs that suit the project, in preference order. IntelliJ IDEA Ultimate goes last as the
-    /// universal fallback (its plugins cover most stacks).
     public static func candidates(forProjectAt dir: URL) -> [String] {
         let fm = FileManager.default
         let names = Set((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
@@ -46,8 +41,6 @@ public enum JetBrainsIDE {
         return out
     }
 
-    /// The IDE to use without asking: the first installed candidate. Nil when none of the
-    /// candidates is installed — the operator chooses.
     public static func autoChoice(forProjectAt dir: URL, installed: Set<String>) -> String? {
         candidates(forProjectAt: dir).first { installed.contains($0) }
     }

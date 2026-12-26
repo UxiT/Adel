@@ -32,6 +32,18 @@ private func read(_ root: URL, _ path: String) -> String {
         #expect(f.bodyLine == 0)
         #expect(f.body == "# Title\n---\n")
     }
+
+    @Test func handlesEmptyFrontMatterAndEOFClosingDelimiter() {
+        let empty = FrontMatter.parse("---\n---\n# Hi\n")
+        #expect(empty.fields.isEmpty)
+        #expect(empty.bodyLine == 2)
+        #expect(empty.body == "# Hi\n")
+
+        let eof = FrontMatter.parse("---\ntitle: Done\n---")
+        #expect(eof.fields["title"] == "Done")
+        #expect(eof.bodyLine == 3)
+        #expect(eof.body == "")
+    }
 }
 
 @Suite struct DocsTree {
@@ -58,6 +70,38 @@ private func read(_ root: URL, _ path: String) -> String {
         #expect(tree.first { $0.path == "docs/flow.excalidraw" }?.kind == .diagram)
         #expect(DocsSite.homePage(root: root, folder: "docs", tree: tree) == "docs/index.md")
         #expect(DocsSite.allPages(tree).contains { $0.path == "docs/guide/index.md" })
+    }
+
+    @Test func treeReusesTextCacheByMtimeAndReadsCategoryIndexOnce() throws {
+        let root = try makeSite([
+            "docs/intro.md": "# Intro\n",
+            "docs/guide/index.md": "---\nsidebar_label: Guide Label\nsidebar_position: 1\n---\n# Guide Heading\n",
+            "docs/guide/page.md": "# Page\n",
+        ])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var cache: [String: (mtime: Date?, text: String)] = [:]
+        let tree1 = DocsSite.tree(root: root, folder: "docs", textCache: &cache)
+        #expect(tree1.first?.path == "docs/guide")
+        #expect(tree1.first?.title == "Guide Label")
+        #expect(tree1.first?.position == 1)
+        #expect(tree1.first?.indexPath == "docs/guide/index.md")
+        #expect(tree1.first?.children?.map(\.path) == ["docs/guide/page.md"])
+        #expect(Set(cache.keys) == ["docs/intro.md", "docs/guide/index.md", "docs/guide/page.md"])
+
+        let introMtime = cache["docs/intro.md"]?.mtime
+        cache["docs/intro.md"] = (introMtime, "# Cached Sentinel\n")
+        let tree2 = DocsSite.tree(root: root, folder: "docs", textCache: &cache)
+        #expect(tree2.first { $0.path == "docs/intro.md" }?.title == "Cached Sentinel")
+
+        try FileManager.default.removeItem(at: root.appendingPathComponent("docs/guide/page.md"))
+        let introURL = root.appendingPathComponent("docs/intro.md")
+        try "# Updated Intro\n".write(to: introURL, atomically: true, encoding: .utf8)
+        let bumped = (introMtime ?? Date()).addingTimeInterval(5)
+        try FileManager.default.setAttributes([.modificationDate: bumped], ofItemAtPath: introURL.path)
+        let tree3 = DocsSite.tree(root: root, folder: "docs", textCache: &cache)
+        #expect(tree3.first { $0.path == "docs/intro.md" }?.title == "Updated Intro")
+        #expect(cache["docs/guide/page.md"] == nil)
     }
 
     @Test func detectsDocusaurusAndPlainFolders() throws {
@@ -153,6 +197,32 @@ private func read(_ root: URL, _ path: String) -> String {
         #expect(hits.map(\.path) == ["b.md", "a.md"])
         #expect(DocsSearch.search("запуск", pages: pages).first?.line == 1)
         #expect(DocsSearch.search("  ", pages: pages).isEmpty)
+    }
+
+    @Test func searchHandlesTitleOnlyMatchesMultilineIndexAndLongSnippets() {
+        let longLine = String(repeating: "word ", count: 40) + "needle " + String(repeating: "tail ", count: 30)
+        let pages: [(path: String, title: String, text: String)] = [
+            ("title-only.md", "Special Title", "unrelated body"),
+            ("multi.md", "Doc", "line zero\nline one\n  line two target  \nline three"),
+            ("long.md", "Long", "intro\n" + longLine),
+        ]
+        let titleHit = DocsSearch.search("special", pages: pages)
+        #expect(titleHit.count == 1)
+        #expect(titleHit[0].line == 0)
+        #expect(titleHit[0].snippet == "")
+        #expect(titleHit[0].matches == 0)
+
+        let multiHit = DocsSearch.search("target", pages: pages)
+        #expect(multiHit.count == 1)
+        #expect(multiHit[0].line == 2)
+        #expect(multiHit[0].snippet == "line two target")
+        #expect(multiHit[0].matches == 1)
+
+        let longHit = DocsSearch.search("needle", pages: pages)
+        #expect(longHit.count == 1)
+        #expect(longHit[0].line == 1)
+        #expect(longHit[0].snippet.contains("needle"))
+        #expect(longHit[0].snippet.hasPrefix("…"))
     }
 }
 

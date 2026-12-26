@@ -1,7 +1,7 @@
 {
   "name": "artel-excalidraw-editor",
   "private": true,
-  "description": "Excalidraw editor and exporter bundled for Artel's markdown preview (built by scripts/build-excalidraw-editor.sh)",
+  "description": "Excalidraw editor and exporter bundled for Adel's markdown preview (built by scripts/build-excalidraw-editor.sh)",
   "type": "module",
   "dependencies": {
     "@excalidraw/excalidraw": "0.18.1",

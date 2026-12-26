@@ -1,7 +1,5 @@
 import Foundation
 
-/// Unix-domain socket carrying hook events from `artel-hook` to the app.
-/// Protocol: one connection per event, payload = one JSON-encoded `HookEvent`, then EOF.
 public enum HookSocket {
     static func makeAddress(_ path: String) -> sockaddr_un? {
         var addr = sockaddr_un()
@@ -15,7 +13,6 @@ public enum HookSocket {
         return addr
     }
 
-    /// Whether a server accepts connections on the unix socket at `path` (a stale socket file refuses them).
     public static func isListening(_ path: String) -> Bool {
         guard var addr = makeAddress(path) else { return false }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -28,7 +25,6 @@ public enum HookSocket {
         }
     }
 
-    /// Sends one event; returns false if nobody listens. Never blocks for long.
     @discardableResult
     public static func send(_ data: Data, to path: String) -> Bool {
         guard var addr = makeAddress(path) else { return false }
@@ -55,12 +51,12 @@ public enum HookSocket {
     }
 }
 
-/// Listens on the hook socket and delivers decoded events on the main queue.
 public final class HookServer: @unchecked Sendable {
     private let path: String
     private var listenFD: Int32 = -1
     private var source: DispatchSourceRead?
     private let queue = DispatchQueue(label: "artel.hook-server")
+    private let clientQueue = DispatchQueue(label: "artel.hook-server.client", qos: .userInitiated, attributes: .concurrent)
     private let onEvent: @Sendable (HookEvent) -> Void
 
     public init(path: String = AppPaths.socket.path, onEvent: @escaping @Sendable (HookEvent) -> Void) {
@@ -69,7 +65,7 @@ public final class HookServer: @unchecked Sendable {
     }
 
     public func start() throws {
-        unlink(path)  // stale socket from a previous run
+        unlink(path)
         guard var addr = HookSocket.makeAddress(path) else { throw POSIXError(.ENAMETOOLONG) }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
@@ -104,7 +100,13 @@ public final class HookServer: @unchecked Sendable {
         while true {
             let client = accept(listenFD, nil, nil)
             if client < 0 { return }
-            queue.async { [weak self] in self?.handle(client) }
+            clientQueue.async { [weak self] in
+                guard let self else {
+                    close(client)
+                    return
+                }
+                self.handle(client)
+            }
         }
     }
 

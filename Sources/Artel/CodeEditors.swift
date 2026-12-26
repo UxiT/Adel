@@ -2,7 +2,7 @@ import ArtelCore
 import AppKit
 import SwiftUI
 
-struct EditorApp: Identifiable, Hashable {
+struct EditorApp: Identifiable, Hashable, Sendable {
     var id: String { url.path }
     var bundleID: String
     var name: String
@@ -11,7 +11,6 @@ struct EditorApp: Identifiable, Hashable {
     var isJetBrains: Bool { JetBrainsIDE.isCodeEditor(bundleID) }
 }
 
-/// Code editors installed on this Mac.
 enum CodeEditors {
     static let knownOthers: [String: String] = [
         "com.microsoft.VSCode": "Visual Studio Code",
@@ -23,20 +22,95 @@ enum CodeEditors {
         "com.exafunction.windsurf": "Windsurf",
     ]
 
-    /// JetBrains IDEs first, then other editors; one entry per bundle id (newest version wins,
-    /// e.g. "GoLand.app" vs "GoLand 2025.3.4.1.app").
-    static func installed() -> [EditorApp] {
+    private struct CacheEntry {
+        var apps: [EditorApp]
+        var timestamp: TimeInterval
+    }
+
+    private static let cacheLock = NSLock()
+    private static var cache: CacheEntry?
+    private static var inFlightScan: Task<[EditorApp], Never>?
+    private static var inFlightID: UInt64 = 0
+    private static let cacheTTL: TimeInterval = 60
+
+    static var cachedInstalled: [EditorApp]? {
+        cacheLock.withLock { cache?.apps }
+    }
+
+    private static func freshCached(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [EditorApp]? {
+        cacheLock.withLock {
+            guard let entry = cache, now - entry.timestamp < cacheTTL else { return nil }
+            return entry.apps
+        }
+    }
+
+    private static func storeCache(_ apps: [EditorApp]) {
+        let now = ProcessInfo.processInfo.systemUptime
+        cacheLock.withLock {
+            cache = CacheEntry(apps: apps, timestamp: now)
+        }
+    }
+
+    static func installed(forceRefresh: Bool = false) -> [EditorApp] {
+        if !forceRefresh, let fresh = freshCached() {
+            return fresh
+        }
+        let result = scanInstalled()
+        storeCache(result)
+        return result
+    }
+
+    static func installedAsync(forceRefresh: Bool = false) async -> [EditorApp] {
+        if !forceRefresh, let fresh = freshCached() {
+            return fresh
+        }
+        let task: Task<[EditorApp], Never> = cacheLock.withLock {
+            if !forceRefresh, let existing = inFlightScan {
+                return existing
+            }
+            inFlightID &+= 1
+            let scanID = inFlightID
+            let t = Task.detached(priority: .userInitiated) {
+                let result = scanInstalled()
+                let now = ProcessInfo.processInfo.systemUptime
+                cacheLock.withLock {
+                    cache = CacheEntry(apps: result, timestamp: now)
+                    if inFlightID == scanID {
+                        inFlightScan = nil
+                    }
+                }
+                return result
+            }
+            inFlightScan = t
+            return t
+        }
+        return await task.value
+    }
+
+    private static func scanInstalled() -> [EditorApp] {
         var byID: [String: EditorApp] = [:]
-        let fm = FileManager.default
+        let fm = FileManager()
         let home = fm.homeDirectoryForCurrentUser
         let dirs = [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications"),
                     URL(fileURLWithPath: "/Applications/JetBrains Toolbox"), home.appendingPathComponent("Applications/JetBrains Toolbox")]
         var candidates: [URL] = []
+        var seenPaths = Set<String>()
+        func appendCandidate(_ url: URL) {
+            let path = url.standardizedFileURL.path
+            if seenPaths.insert(path).inserted {
+                candidates.append(url)
+            }
+        }
         for d in dirs {
-            candidates += ((try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "app" }
+            let entries = (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: nil)) ?? []
+            for url in entries where url.pathExtension == "app" {
+                appendCandidate(url)
+            }
         }
         for id in knownOthers.keys {
-            candidates += NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id)
+            for url in NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id) {
+                appendCandidate(url)
+            }
         }
         for url in candidates {
             guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier else { continue }
@@ -45,7 +119,6 @@ enum CodeEditors {
             let name = JetBrainsIDE.codeEditors[id] ?? knownOthers[id] ?? url.deletingPathExtension().lastPathComponent
             let app = EditorApp(bundleID: id, name: name, url: url, version: version)
             if let existing = byID[id] {
-                // Newer version wins; on a tie prefer the plain name ("GoLand.app" over "GoLand 2025.3.app").
                 let order = existing.version.compare(version, options: .numeric)
                 if order == .orderedDescending { continue }
                 if order == .orderedSame && existing.url.lastPathComponent.count <= url.lastPathComponent.count { continue }
@@ -73,25 +146,33 @@ struct EditorRequest: Identifiable {
 }
 
 extension AppModel {
-    /// Opens code in the project's editor. The first time: a matching JetBrains IDE is chosen
-    /// automatically, otherwise the operator is asked; the choice is saved in the project.
-    /// `root` (worktree or project folder) is opened too, so an IDE opens files inside the project.
     func openInEditor(projectID: UUID, root: URL, files: [URL] = []) {
-        guard var project = project(projectID) else { return }
+        guard let project = project(projectID) else { return }
         let urls = [root] + files
         if let path = project.editorPath, FileManager.default.fileExists(atPath: path) {
             CodeEditors.open(urls, with: URL(fileURLWithPath: path))
             return
         }
-        let installed = CodeEditors.installed()
-        if let id = JetBrainsIDE.autoChoice(forProjectAt: project.url, installed: Set(installed.map(\.bundleID))),
-           let app = installed.first(where: { $0.bundleID == id }) {
-            project.editorPath = app.url.path
-            updateProject(project)
-            CodeEditors.open(urls, with: app.url)
-            return
+        let projectURL = project.url
+        Task { @MainActor [weak self] in
+            let installed = await CodeEditors.installedAsync()
+            let installedIDs = Set(installed.map(\.bundleID))
+            let autoID = await Task.detached(priority: .userInitiated) {
+                JetBrainsIDE.autoChoice(forProjectAt: projectURL, installed: installedIDs)
+            }.value
+            guard let self, var current = self.project(projectID) else { return }
+            if let path = current.editorPath, FileManager.default.fileExists(atPath: path) {
+                CodeEditors.open(urls, with: URL(fileURLWithPath: path))
+                return
+            }
+            if let autoID, let app = installed.first(where: { $0.bundleID == autoID }) {
+                current.editorPath = app.url.path
+                self.updateProject(current)
+                CodeEditors.open(urls, with: app.url)
+                return
+            }
+            self.editorRequest = EditorRequest(projectID: projectID, urls: urls)
         }
-        editorRequest = EditorRequest(projectID: projectID, urls: urls)
     }
 
     func chooseEditor(_ app: URL, for request: EditorRequest) {
@@ -102,20 +183,27 @@ extension AppModel {
         CodeEditors.open(request.urls, with: app)
     }
 
-    /// Where a task's code lives: its worktree, else the project.
     func codeRoot(for task: ArtelTask) -> URL {
         if let wt = task.worktree, FileManager.default.fileExists(atPath: wt) { return URL(fileURLWithPath: wt) }
         return project(task.projectID)?.url ?? task.directory
     }
 }
 
-/// "Open code with…" — asked once per project.
 struct EditorChoiceSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let request: EditorRequest
-    @State private var apps: [EditorApp] = []
+    @State private var apps: [EditorApp]
     @State private var selection: EditorApp?
+    @State private var isLoading: Bool
+
+    init(request: EditorRequest) {
+        self.request = request
+        let cached = CodeEditors.cachedInstalled
+        _apps = State(initialValue: cached ?? [])
+        _selection = State(initialValue: cached?.first)
+        _isLoading = State(initialValue: cached == nil)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -135,7 +223,11 @@ struct EditorChoiceSheet: View {
             }
             .frame(height: 220)
             .overlay {
-                if apps.isEmpty { Text("No code editors found").foregroundStyle(.secondary) }
+                if isLoading && apps.isEmpty {
+                    ProgressView()
+                } else if apps.isEmpty {
+                    Text("No code editors found").foregroundStyle(.secondary)
+                }
             }
             HStack {
                 Button("Other App…") {
@@ -156,17 +248,20 @@ struct EditorChoiceSheet: View {
         }
         .padding(20)
         .frame(width: 480)
-        .onAppear {
-            apps = CodeEditors.installed()
-            selection = apps.first
+        .task {
+            let loaded = await CodeEditors.installedAsync()
+            apps = loaded
+            isLoading = false
+            if selection == nil || !loaded.contains(where: { $0 == selection }) {
+                selection = loaded.first
+            }
         }
     }
 }
 
-/// Project settings row: current editor + change / reset.
 struct EditorSettingRow: View {
     @Binding var editorPath: String?
-    @State private var apps: [EditorApp] = []
+    @State private var apps: [EditorApp] = CodeEditors.cachedInstalled ?? []
 
     var body: some View {
         Picker("Code Editor", selection: $editorPath) {
@@ -178,6 +273,8 @@ struct EditorSettingRow: View {
                 Text(URL(fileURLWithPath: editorPath).deletingPathExtension().lastPathComponent).tag(Optional(editorPath))
             }
         }
-        .onAppear { apps = CodeEditors.installed() }
+        .task {
+            apps = await CodeEditors.installedAsync()
+        }
     }
 }

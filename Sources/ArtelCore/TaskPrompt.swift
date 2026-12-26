@@ -1,6 +1,5 @@
 import Foundation
 
-/// The first message a task session gets: the prompt frame filled with the task.
 public enum TaskPrompt {
     public static func build(task: ArtelTask, project: Project, worktree: String?,
                              frame: String = PromptTemplate.defaultFrame) -> String {

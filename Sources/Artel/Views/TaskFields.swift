@@ -2,7 +2,6 @@ import ArtelCore
 import AppKit
 import SwiftUI
 
-/// Model picker with "default" and a free-form id.
 struct ModelField: View {
     @Binding var model_: String?
     let agent: any CodingAgent
@@ -27,7 +26,6 @@ struct ModelField: View {
     }
 }
 
-/// A labelled row of a task settings grid.
 struct MetaRow<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
@@ -45,25 +43,30 @@ struct MetaRow<Content: View>: View {
     }
 }
 
-/// Agent and model of a task: rows for a `Grid`.
-/// Shared by the task window and the new-task draft, which bind them to different storage.
 struct TaskSettingsFields: View {
+    @Environment(AppModel.self) private var app
     @Binding var model_: String?
     @Binding var agentID: String
+    var projectID: UUID? = nil
 
-    /// The chosen agent: its model list drives the model field.
-    private var agent: any CodingAgent { CodingAgents.agent(forID: agentID) }
+    private var agent: any CodingAgent { app.agent(forID: agentID, projectID: projectID) }
+
+    static func switchAgent(to newID: String, agentID: Binding<String>, model: Binding<String?>,
+                            resolvedAgent: (any CodingAgent)? = nil) {
+        agentID.wrappedValue = newID
+        let target = resolvedAgent ?? CodingAgents.agent(forID: newID)
+        if let m = model.wrappedValue, !target.models.contains(where: { $0.id == m }) {
+            model.wrappedValue = nil
+        }
+    }
 
     var body: some View {
         MetaRow("Agent") {
             Picker("", selection: Binding(get: { agentID }, set: { newID in
-                agentID = newID
-                // The previous agent's model may not exist for the new one, so fall back to choosing at launch.
-                if let m = model_, !CodingAgents.agent(forID: newID).models.contains(where: { $0.id == m }) {
-                    model_ = nil
-                }
+                Self.switchAgent(to: newID, agentID: $agentID, model: $model_,
+                                 resolvedAgent: app.agent(forID: newID, projectID: projectID))
             })) {
-                ForEach(CodingAgents.all, id: \.agentID) { agent in
+                ForEach(app.enabledAgents(for: projectID), id: \.agentID) { agent in
                     Text(agent.displayName).tag(agent.agentID)
                 }
             }.labelsHidden()

@@ -1,6 +1,5 @@
 import Foundation
 
-/// One event in a task's life. Stored as JSON lines in `history.jsonl` next to task.md.
 public struct TaskHistoryEntry: Codable, Equatable, Sendable {
     public enum Actor: String, Codable, Sendable {
         case `operator`, agent, artel
@@ -8,7 +7,7 @@ public struct TaskHistoryEntry: Codable, Equatable, Sendable {
             switch self {
             case .operator: "You"
             case .agent: "Agent"
-            case .artel: "Artel"
+            case .artel: "Adel"
             }
         }
 
@@ -22,9 +21,6 @@ public struct TaskHistoryEntry: Codable, Equatable, Sendable {
     }
 
     public enum Kind: String, Codable, Sendable {
-        /// created · status change · agent session started · misc.
-        /// `comment`, `artifact`, `merge` and `conflict` come from the removed plan/review workflow
-        /// and are only read from old histories.
         case created, status, comment, launch, artifact, merge, conflict, note
     }
 
@@ -34,7 +30,6 @@ public struct TaskHistoryEntry: Codable, Equatable, Sendable {
     public var text: String
     public var from: TaskStatus?
     public var to: TaskStatus?
-    /// Artifact file name (plan.md…) for `.artifact`.
     public var file: String?
     public var iteration: Int?
 
@@ -69,7 +64,6 @@ public enum TaskHistory {
         return d
     }
 
-    /// Appends one line (O_APPEND, so concurrent writers don't clobber each other).
     public static func append(_ entry: TaskHistoryEntry, in directory: URL) throws {
         var data = try encoder.encode(entry)
         data.append(0x0A)
@@ -84,16 +78,13 @@ public enum TaskHistory {
         try h.write(contentsOf: data)
     }
 
-    /// Entries in file order; unreadable lines are skipped.
     public static func load(from directory: URL) -> [TaskHistoryEntry] {
         guard let text = try? String(contentsOf: file(in: directory), encoding: .utf8) else { return [] }
         let d = decoder
         return text.split(separator: "\n").compactMap { try? d.decode(TaskHistoryEntry.self, from: Data($0.utf8)) }
     }
 
-    /// The task's timeline, oldest first; tasks older than the log get a synthetic "created" entry.
     public static func timeline(for task: ArtelTask) -> [TaskHistoryEntry] {
-        // Old workflow stages collapse into one status: their transitions may now read "X → X".
         var entries = load(from: task.directory).filter { $0.kind != .status || $0.from == nil || $0.from != $0.to }
         if !entries.contains(where: { $0.kind == .created }) {
             entries.append(TaskHistoryEntry(date: task.created, actor: .operator, kind: .created, text: "Task created"))

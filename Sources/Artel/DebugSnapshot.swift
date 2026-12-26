@@ -2,10 +2,7 @@ import ArtelCore
 import AppKit
 import WebKit
 
-/// Development aid: `ARTEL_SNAPSHOT=/path/shot.png` renders the main window to a PNG every few seconds.
-/// Uses the app's own view hierarchy, so it needs no screen-recording permission.
 enum DebugSnapshot {
-    /// Vibrancy (NSVisualEffectView) doesn't render into cacheDisplay; snapshot mode uses solid backgrounds.
     static let enabled = !(ProcessInfo.processInfo.environment["ARTEL_SNAPSHOT"] ?? "").isEmpty
 
     @MainActor static func startIfRequested() {
@@ -16,13 +13,14 @@ enum DebugSnapshot {
     }
 
     @MainActor static func capture(to url: URL, window preferred: NSWindow? = nil) {
-        // The given or frontmost window (main, task or settings); an open sheet is a window of its own: capture it instead.
         let front = preferred ?? NSApp.orderedWindows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 400 && $0.sheetParent == nil })
         guard let window = front?.attachedSheet ?? front,
               let view = window.contentView?.superview ?? window.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: rep)
-        // Web views draw out of process and come out blank: snapshot each and paint it over its frame.
+        if let context = NSGraphicsContext(bitmapImageRep: rep)?.cgContext {
+            drawTerminals(in: view, relativeTo: view, context: context)
+        }
         let webs = webViews(in: view)
         guard !webs.isEmpty else {
             try? rep.representation(using: .png, properties: [:])?.write(to: url)
@@ -40,7 +38,6 @@ enum DebugSnapshot {
                     NSGraphicsContext.saveGraphicsState()
                     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
                     for (frame, image) in images {
-                        // The bitmap's origin is bottom-left; the view may be flipped.
                         let y = view.isFlipped ? view.bounds.height - frame.maxY : frame.minY
                         image.draw(in: NSRect(x: frame.minX, y: y, width: frame.width, height: frame.height))
                     }
@@ -51,38 +48,36 @@ enum DebugSnapshot {
         }
     }
 
+    @MainActor private static func drawTerminals(in view: NSView, relativeTo root: NSView, context: CGContext) {
+        guard !view.isHidden else { return }
+        if let terminal = view as? SessionTerminalView, let layer = terminal.layer {
+            let frame = terminal.convert(terminal.bounds, to: root)
+            context.saveGState()
+            context.translateBy(x: frame.minX, y: root.isFlipped ? root.bounds.height - frame.maxY : frame.minY)
+            context.clip(to: terminal.bounds)
+            if let snapshot = terminal.snapshotImage(),
+               let cgImage = snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                context.draw(cgImage, in: terminal.bounds)
+            } else {
+                layer.render(in: context)
+            }
+            if let background = layer.backgroundColor {
+                context.setBlendMode(.destinationOver)
+                context.setFillColor(background)
+                context.fill(terminal.bounds)
+            }
+            context.restoreGState()
+        } else {
+            for subview in view.subviews { drawTerminals(in: subview, relativeTo: root, context: context) }
+        }
+    }
+
     @MainActor static func webViews(in view: NSView) -> [WKWebView] {
         if let web = view as? WKWebView { return web.isHiddenOrHasHiddenAncestor ? [] : [web] }
         return view.subviews.flatMap(webViews)
     }
 }
 
-/// Development aid: `ARTEL_DEBUG_SCRIPT='[{"launch":"ARTEL-1","model":"haiku"}, …]'`
-/// runs model actions after start-up, bypassing UI gestures (drag-and-drop can't be scripted from outside).
-/// Steps (one key each, plus parameters):
-///   wait: seconds · section: workspace|projects|tasks [doc: path] · project: index — show its docs
-///   edit: bool [task, text] — the open page (or task text) in / out of the editor, optionally typing text
-///   files: bool — the project's file tree instead of its docs · docsSearch: query
-///   rightClick: [x, y] — right click at that point of the main window (from its top-left), log the menu
-///   webEval: JavaScript — run it in every visible web view, log the result
-///   excalidraw: bool — install / remove the Excalidraw download (ARTEL_EXCALIDRAW_BUNDLE = a local zip) · webText — log what the previews rendered
-///   · select: task · launch: task [model, worktree, into (session index), clear]
-///   resize: session index [columns, rows] — resize its card in grid cells · draggingTask: bool — show the new-session drop target
-///   open: task · close · newTask: title — the task window with a new-task draft · createTask — create the open draft
-///   closeTab · confirmCloseTab — request closing the selected tab, then confirm its confirmation dialog
-///   openNoTask: session id — open the archived session overview and its files
-///   convertNoTask: session id — promote its archive to a numbered done task and open it
-///   waitStatus: task + status [timeout] · waitIdle: task [timeout] — the task's session stops working
-///   setStatus: task + to (new|in-progress|done) — set the status as the operator; done with a worktree opens its dialog
-///   done: task [removeWorktree, deleteBranch] — close the task, bypassing the dialog
-///   snapshot: path [of: main|task] — render the frontmost (or the given) window, or the sheet open on it
-///   front: main|task — bring that window to the front
-///   settings: true — open the Settings window · newSession: true — the new-session sheet
-///   launchSheet: task — the launch dialog · projectSettings: project index — its settings sheet
-///   commitSheet: project index — the .artel commit sheet · dismiss: true — close sheets and dialogs above
-///   addProject: folder path — add it, or open the add-project sheet if it lacks git or CLAUDE.md
-///   completeProject: true — finish that sheet without CLAUDE.md and git init
-/// Progress is appended to $ARTEL_DEBUG_LOG if set.
 enum DebugScript {
     @MainActor static func run(_ model: AppModel) async {
         guard let json = ProcessInfo.processInfo.environment["ARTEL_DEBUG_SCRIPT"],
@@ -105,10 +100,9 @@ enum DebugScript {
 
     @MainActor static var menuObserver: Any?
 
-    /// Virtual key codes of the keys debug scripts press (ANSI layout).
     static func keyCode(_ key: String) -> UInt16 {
-        let codes: [String: UInt16] = ["a": 0, "s": 1, "z": 6, "x": 7, "c": 8, "v": 9, "r": 15, "e": 14, "\r": 36, "\u{1b}": 53, "\u{7f}": 51,
-                                      "[": 33, "\u{F700}": 126, "\u{F701}": 125]
+        let codes: [String: UInt16] = ["a": 0, "s": 1, "f": 3, "j": 38, "k": 40, "z": 6, "x": 7, "c": 8, "v": 9, "r": 15, "e": 14, "\r": 36, "\u{1b}": 53, "\u{7f}": 51,
+                                      "t": 17, "w": 13, ".": 47, "[": 33, "\u{F700}": 126, "\u{F701}": 125]
         return codes[key.lowercased()] ?? 0
     }
 
@@ -144,15 +138,43 @@ enum DebugScript {
             if let doc = step["doc"] as? String { model.docsPath = doc }
             log("section \(section.rawValue)")
         }
-        if let index = step["resize"] as? Int {
-            let sessions = model.sessions(inTab: model.selectedTabID)
-            if index >= 0, index < sessions.count {
-                let id = sessions[index].id
-                let columns = step["columns"] as? Int ?? 1
-                let rows = step["rows"] as? Int ?? 1
-                model.resize(session: id, columnSpan: columns, rowSpan: rows)
-                log("resize \(id): \(columns)×\(rows)")
+        if let index = step["terminal"] as? Int, index >= 0, index < model.state.projects.count {
+            let axis: SplitAxis? = switch step["split"] as? String {
+            case "right": .horizontal
+            case "down": .vertical
+            default: nil
             }
+            let id = model.startTerminal(project: model.state.projects[index], profileID: step["profile"] as? String,
+                                         placement: PanePlacement(axis: axis))
+            log("terminal \(id ?? "-") split \(axis?.rawValue ?? "auto")")
+        }
+        if let profile = step["terminalProfile"] as? String, let id = model.focusedSessionID {
+            model.setTerminalProfile(profile, for: id)
+            log("terminal \(id) profile \(profile)")
+        }
+        if let index = step["focusPane"] as? Int {
+            model.focus(index: index)
+            log("focusPane \(index) → \(model.focusedSessionID ?? "-")")
+        }
+        if let mode = step["appearance"] as? String {
+            NSApp.appearance = NSAppearance(named: mode.lowercased() == "dark" ? .darkAqua : .aqua)
+        }
+        if let size = step["windowSize"] as? [Double], size.count == 2 {
+            model.mainWindow?.setContentSize(NSSize(width: size[0], height: size[1]))
+        }
+        if let index = step["tab"] as? Int, model.state.tabs.indices.contains(index) {
+            model.selectTab(model.state.tabs[index].id)
+        }
+        if let expanded = step["inbox"] as? Bool { model.showDecisionInbox = expanded }
+        if step["togglePanel"] as? Bool == true { model.toggleTerminalPanel() }
+        if step["zoomPane"] as? Bool == true { model.toggleExpanded() }
+        if step["dockTerminal"] as? Bool == true, let id = model.focusedSessionID, let record = model.record(id) {
+            model.toggleQuickTerminalAssignment(record)
+        }
+        if step["layout"] as? Bool == true {
+            let tab = model.selectedTabID
+            log("layout \(model.paneIDs(inTab: tab)) \(model.layout(ofTab: tab).map { String(describing: $0) } ?? "nil")")
+            log("focused \(model.focusedSessionID ?? "-") pending stop \(model.sessionToStop?.id ?? "-")")
         }
         if let dragging = step["draggingTask"] as? Bool {
             model.isDraggingTask = dragging
@@ -168,7 +190,6 @@ enum DebugScript {
                 }
             }
             if let of {
-                // An occluded window isn't redrawn: bring it up and let it render first.
                 of.orderFrontRegardless()
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -204,7 +225,6 @@ enum DebugScript {
         if let title = step["newTask"] as? String { model.requestNewTask(title: title) }
         if step["createTask"] != nil, let draft = model.newTaskDraft { model.createTask(draft) }
         if let edit = step["edit"] as? Bool, let id = model.docsProjectID, let project = model.project(id) {
-            // The open project page (or, with `task`, the open task's text) in or out of the editor.
             let key: DocumentKey
             if let t = task(model, step["task"]) { key = .task(t.id) } else if let path = model.docsPath { key = .projectFile(id, path) } else { return }
             if edit {
@@ -220,7 +240,6 @@ enum DebugScript {
             log("edit \(edit) \(key.raw)")
         }
         if step["webText"] != nil {
-            // What the markdown previews actually rendered (snapshots can't always show web views).
             for window in NSApp.windows where window.isVisible {
                 for web in DebugSnapshot.webViews(in: window.contentView?.superview ?? window.contentView ?? NSView()) {
                     let text = try? await web.evaluateJavaScript(
@@ -230,7 +249,6 @@ enum DebugScript {
             }
         }
         if let install = step["excalidraw"] as? Bool {
-            // Install (true) or remove (false) the Excalidraw download, as the settings button does.
             let addon = ExcalidrawAddon.shared
             if install {
                 addon.install()
@@ -241,7 +259,6 @@ enum DebugScript {
             log("excalidraw addon: \(addon.state)")
         }
         if let key = step["key"] as? String, let window = NSApp.keyWindow ?? model.mainWindow {
-            // A key press through the normal event path (menus' key equivalents first), e.g. "z" + ["cmd"].
             var flags: NSEvent.ModifierFlags = []
             for m in step["modifiers"] as? [String] ?? [] {
                 switch m {
@@ -256,14 +273,14 @@ enum DebugScript {
                 if let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
                                                 windowNumber: window.windowNumber, context: nil, characters: key,
                                                 charactersIgnoringModifiers: key, isARepeat: false, keyCode: Self.keyCode(key)) {
-                    // Through the event queue, like a real key press (local monitors see it, then menus, then views).
                     NSApp.postEvent(event, atStart: false)
                 }
             }
-            log("key \(flags.contains(.command) ? "⌘" : "")\(key) → first responder \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")")
+            let prefix = (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
+                + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "")
+            log("key \(prefix)\(key) → first responder \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")")
         }
         if let point = step["rightClick"] as? [Double], point.count == 2, let window = model.mainWindow {
-            // A right click at [x, y] (points from the window's top-left); the menu that opens is logged and closed.
             if menuObserver == nil {
                 menuObserver = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
                     guard let menu = note.object as? NSMenu else { return }
@@ -283,7 +300,6 @@ enum DebugScript {
             log("rightClick \(point) window \(window.frame) content \(window.contentView?.frame ?? .zero)")
         }
         if let script = step["webEval"] as? String {
-            // Runs JavaScript in every visible web view (preview, drawing editor) and logs the results.
             for window in NSApp.windows where window.isVisible {
                 for web in DebugSnapshot.webViews(in: window.contentView?.superview ?? window.contentView ?? NSView()) {
                     let result = try? await web.evaluateJavaScript(script)
@@ -305,8 +321,13 @@ enum DebugScript {
             model.debugOpenSettings += 1
             log("settings")
         }
-        if step["newSession"] != nil {
-            model.newSessionRequest = NewSessionRequest(projectID: model.state.projects.first?.id)
+        if let value = step["newSession"] {
+            model.newSessionRequest = NewSessionRequest(projectID: model.state.projects.first?.id,
+                                                        kind: value as? String == "terminal" ? .terminal : .agent)
+        }
+        if step["repeatLast"] != nil {
+            model.repeatLastPane()
+            log("repeatLast → \(model.state.sessions.map { "\($0.name) (\($0.kind.rawValue))" })")
         }
         if let path = step["addProject"] as? String {
             model.addProject(at: URL(fileURLWithPath: path, isDirectory: true))
@@ -323,9 +344,14 @@ enum DebugScript {
         if let i = step["projectSettings"] as? Int, i < model.state.projects.count {
             model.projectSettingsID = model.state.projects[i].id
         }
-        if let i = step["commitSheet"] as? Int, i < model.state.projects.count {
-            model.commitRequest = CommitRequest(projectID: model.state.projects[i].id,
-                                                changes: ["M .artel/tasks/SHOP-1-demo/task.md"], message: "artel: SHOP-1 → in-progress")
+        if let i = step["commitSheet"] as? Int, model.state.projects.indices.contains(i) {
+            let projectID = model.state.projects[i].id
+            if step["repoChanges"] as? Bool == true {
+                model.requestCommit(projectID: projectID)
+            } else {
+                let preview = TaskCommitPreview(taskDir: TaskStore.folderName, changes: [" M .artel/tasks/SHOP-1-demo/task.md"])
+                model.commitRequest = CommitRequest(projectID: projectID, preview: preview, message: "artel: SHOP-1 → in-progress")
+            }
         }
         if step["dismiss"] != nil {
             model.pendingProject = nil
@@ -341,13 +367,12 @@ enum DebugScript {
             model.selectedTaskID = t.id
         }
         if let t = task(model, step["launch"]) {
-            let sessions = model.sessions(inTab: model.selectedTabID)
-            let into = (step["into"] as? Int).flatMap { $0 < sessions.count ? sessions[$0].id : nil }
+            let sessions = model.paneIDs(inTab: model.selectedTabID)
+            let into = (step["into"] as? Int).flatMap { $0 < sessions.count ? sessions[$0] : nil }
             let worktree = step["worktree"] as? Bool ?? false
             model.launch(TaskLaunchRequest(taskID: t.id, sessionID: into), model: step["model"] as? String,
                          saveModel: true, clearContext: step["clear"] as? Bool ?? true, useWorktree: worktree)
             log("launch \(t.taskID)\(worktree ? " worktree" : "")")
-            // Let the agent start before the next step looks at its state.
             _ = await poll(30) { model.activeSession(for: t).map { model.status($0.id).activity == .working } ?? false }
         }
         if let id = step["waitStatus"] as? String, let target = (step["status"] as? String).flatMap(TaskStatus.init(stored:)) {

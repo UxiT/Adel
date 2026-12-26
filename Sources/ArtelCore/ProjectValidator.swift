@@ -1,7 +1,5 @@
 import Foundation
 
-/// What a folder lacks to use everything Artel offers. Only `notADirectory` blocks adding a project: without git there
-/// are no task worktrees and diffs, without a filled CLAUDE.md Claude Code starts with no project description.
 public enum ProjectValidator {
     public enum Issue: Equatable, Sendable {
         case notADirectory
@@ -25,13 +23,10 @@ public enum ProjectValidator {
         return result
     }
 
-    /// The folder is the root of a git repository. `.git` is a directory in a normal clone and a file in a
-    /// worktree/submodule. Checked live, not stored: the operator may run `git init` after adding the project.
     public static func isGitRepository(_ url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path)
     }
 
-    /// The description is "filled" when there is real text besides headings, comments and template hints.
     public static func hasDescription(_ markdown: String) -> Bool {
         var inComment = false
         for raw in markdown.split(whereSeparator: \.isNewline) {
@@ -61,24 +56,19 @@ public enum ProjectValidator {
         # \(projectName)
 
         ## Description
-        <!-- Required: what the project is, who it is for and why. -->
 
         ## Stack
-        <!-- Languages, frameworks, key libraries. Details in docs/stack.md -->
 
         ## Architecture
-        <!-- Main modules and how they connect. Details in docs/arch.md -->
 
         ## Commands
-        <!-- How to build, run, test and lint. -->
 
         ## Conventions
-        <!-- Code style, commit rules, what the agent must not do. -->
+
         """
     }
 }
 
 extension Project {
-    /// Worktrees, diffs, the base branch and committing `.artel/` need git; without it tasks run in the project folder.
     public var isGitRepository: Bool { ProjectValidator.isGitRepository(url) }
 }

@@ -1,7 +1,6 @@
 import ArtelCore
 import AppKit
 
-/// "Done" for a task with a worktree: the operator decides what happens to it.
 struct DoneRequest: Identifiable {
     let id = UUID()
     var taskID: String
@@ -9,10 +8,46 @@ struct DoneRequest: Identifiable {
 
 extension AppModel {
     func baseBranch(for project: Project) -> String {
-        project.baseBranch ?? git?.currentBranch(project.path) ?? "main"
+        if let explicit = project.baseBranch { return explicit }
+        if let cached = cachedBaseBranches[project.id] { return cached }
+        refreshBaseBranchIfNeeded(for: project)
+        return "main"
     }
 
-    /// Status chosen by the operator (menu, board). Closing a task with a worktree asks what to do with it.
+    func refreshBaseBranchIfNeeded(for project: Project) {
+        guard project.baseBranch == nil, cachedBaseBranches[project.id] == nil else { return }
+        guard !baseBranchChecked.contains(project.id) else { return }
+        guard let git else { return }
+        let projectID = project.id
+        guard baseBranchRefreshing.insert(projectID).inserted else { return }
+        let projectPath = project.path
+        let projectURL = project.url
+        Task.detached(priority: .utility) { [weak self] in
+            let isGit = ProjectValidator.isGitRepository(projectURL)
+            let branch = isGit ? git.currentBranch(projectPath) : nil
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.baseBranchRefreshing.remove(projectID)
+                guard self.project(projectID) != nil else { return }
+                self.knownGitRepoChecks.insert(projectID)
+                self.baseBranchChecked.insert(projectID)
+                if isGit {
+                    if !self.gitRepoProjects.contains(projectID) {
+                        self.gitRepoProjects.insert(projectID)
+                    }
+                    if let branch, self.cachedBaseBranches[projectID] != branch {
+                        self.cachedBaseBranches[projectID] = branch
+                    }
+                } else {
+                    if self.gitRepoProjects.contains(projectID) {
+                        self.gitRepoProjects.remove(projectID)
+                    }
+                    self.cachedBaseBranches.removeValue(forKey: projectID)
+                }
+            }
+        }
+    }
+
     func setStatus(_ task: ArtelTask, _ status: TaskStatus) {
         guard task.status != status else { return }
         if status == .done, task.worktree != nil {
@@ -24,31 +59,63 @@ extension AppModel {
         updateTask(t, debounce: false)
     }
 
-    /// Closes the task; optionally stops its sessions and removes the worktree (and the branch).
-    /// Merging the branch is up to the operator (or the agent) — Artel doesn't merge.
     func closeTask(_ task: ArtelTask, stopSessions: Bool, removeWorktree: Bool, deleteBranch: Bool) {
         guard let project = project(task.projectID) else { return }
         var t = self.task(task.id) ?? task
-        // The session's cwd disappears with the worktree.
         if stopSessions || removeWorktree {
-            for s in sessions(for: t) where stopSessions || s.cwd == t.worktree { stopSession(s.id) }
-        }
-        if removeWorktree, let git, let wt = t.worktree {
-            do {
-                try git.removeWorktree(repo: project.path, path: wt)
-                record(t, TaskHistoryEntry(actor: .artel, kind: .note, text: "Worktree removed"))
-                t.worktree = nil
-                if deleteBranch, let branch = t.branch {
-                    // Not forced: git refuses to drop a branch that isn't merged anywhere.
-                    try git.deleteBranch(repo: project.path, branch: branch, force: false)
-                    record(t, TaskHistoryEntry(actor: .artel, kind: .note, text: "Branch \(branch) deleted"))
-                    t.branch = nil
-                }
-            } catch {
-                errorMessage = "The task is closed, but git couldn't remove the worktree or branch: \(error.localizedDescription)"
+            var stoppedAny = false
+            for s in sessions(for: t) where stopSessions || s.cwd == t.worktree {
+                stopSession(s.id, saveImmediately: false)
+                stoppedAny = true
             }
+            if stoppedAny { saveImmediatelyAsync() }
         }
         t.status = .done
         updateTask(t, debounce: false)
+
+        guard removeWorktree, let git, let wt = t.worktree else { return }
+        let taskID = t.id
+        let fallbackTask = t
+        let repoPath = project.path
+        let branchToDelete = deleteBranch ? t.branch : nil
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var removedWorktree = false
+            var deletedBranch: String?
+            var gitError: Error?
+            do {
+                try git.removeWorktree(repo: repoPath, path: wt)
+                removedWorktree = true
+                if let branch = branchToDelete {
+                    try git.deleteBranch(repo: repoPath, branch: branch, force: false)
+                    deletedBranch = branch
+                }
+            } catch {
+                gitError = error
+            }
+            let didRemoveWorktree = removedWorktree
+            let removedBranch = deletedBranch
+            let failure = gitError
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var current = self.task(taskID) ?? fallbackTask
+                var changed = false
+                if didRemoveWorktree {
+                    self.record(current, TaskHistoryEntry(actor: .artel, kind: .note, text: "Worktree removed"))
+                    current.worktree = nil
+                    changed = true
+                }
+                if let branch = removedBranch {
+                    self.record(current, TaskHistoryEntry(actor: .artel, kind: .note, text: "Branch \(branch) deleted"))
+                    current.branch = nil
+                    changed = true
+                }
+                if changed {
+                    self.updateTask(current, debounce: false)
+                }
+                if let failure {
+                    self.errorMessage = "The task is closed, but git couldn't remove the worktree or branch: \(failure.localizedDescription)"
+                }
+            }
+        }
     }
 }

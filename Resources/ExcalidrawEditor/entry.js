@@ -1,12 +1,8 @@
-// Excalidraw for Artel: the editor (React component) and the SVG exporter in one ES module, loaded lazily by
-// Resources/DocsRenderer from artel-res://local/ext/excalidraw/. Fonts are served from the same folder
-// (window.EXCALIDRAW_ASSET_PATH), so nothing is fetched from the network.
 import { createElement as h } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Excalidraw, exportToSvg, getSceneVersion, restore, serializeAsJSON } from '@excalidraw/excalidraw';
 import '@excalidraw/excalidraw/index.css';
 
-/// The scene as a .excalidraw file. `source` would be the page's origin (artel-res://local): name Artel instead.
 const serialize = (elements, appState, files) => {
   const scene = JSON.parse(serializeAsJSON(elements, appState, files, 'local'));
   scene.source = 'artel';
@@ -18,8 +14,6 @@ const parse = (json) => {
   return restore(JSON.parse(json), null, null, { refreshDimensions: false, repairBindings: true });
 };
 
-/// Mounts the editor into `container`. `onChange(json)` gets the scene as a .excalidraw file whenever the drawing
-/// (not the viewport) changes.
 export function mountEditor(container, { json, theme = 'light', onChange, onReady }) {
   const data = parse(json);
   let api = null;
@@ -36,9 +30,7 @@ export function mountEditor(container, { json, theme = 'light', onChange, onRead
     },
     theme,
     langCode: 'en',
-    // One editor per page: shortcuts work wherever the focus is in it.
     handleKeyboardGlobally: true,
-    // The API also hangs on the container, for debugging (Artel's webEval debug step).
     excalidrawAPI: (a) => { api = a; container.excalidrawAPI = a; if (onReady) onReady(); },
     UIOptions: {
       canvasActions: { loadScene: false, saveToActiveFile: false, saveAsImage: true, export: false, toggleTheme: false },
@@ -64,7 +56,6 @@ export function mountEditor(container, { json, theme = 'light', onChange, onRead
   };
 }
 
-/// A .excalidraw scene as an SVG element, in Excalidraw's own rendering.
 export async function sceneToSvg(json, theme = 'light') {
   const data = parse(json);
   if (!data) throw new Error('not an Excalidraw scene');
@@ -77,5 +68,4 @@ export async function sceneToSvg(json, theme = 'light') {
   });
 }
 
-/// An empty drawing, as written for "New Diagram".
 export const emptyScene = () => serialize([], { viewBackgroundColor: '#ffffff' }, {});

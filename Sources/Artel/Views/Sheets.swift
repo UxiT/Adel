@@ -10,7 +10,6 @@ struct AddProjectSheet: View {
 
     private var notGit: Bool { pending.issues.contains(.notAGitRepository) }
     private var missingClaudeMD: Bool { pending.issues.contains(.missingClaudeMD) }
-    /// CLAUDE.md is missing or has no description: the sheet offers to fill it, adding without it is allowed too.
     private var offersClaudeMD: Bool { missingClaudeMD || pending.issues.contains(.emptyClaudeMD) }
 
     var body: some View {
@@ -68,7 +67,6 @@ struct AddProjectSheet: View {
     }
 }
 
-/// Bordered markdown source editor for forms and sheets.
 struct MarkdownEditor: View {
     @Binding var text: String
 
@@ -92,83 +90,206 @@ struct NewSessionSheet: View {
     @State private var permissionMode = "auto"
     @State private var prompt = ""
     @State private var archivesNoTask = true
+    @State private var splitAxis: SplitAxis?
+    @State private var profileID: String?
+    @State private var kind: SessionKind = .agent
+    @State private var cachedLoginShell = "/bin/zsh"
+
+    private var isTerminal: Bool { kind == .terminal }
 
     private let customTag = "__custom__"
+    private static let pickerWidth: CGFloat = 190
 
-    /// Models of the selected agent; custom ids stay free-form.
-    private var agent: any CodingAgent { CodingAgents.agent(forID: agentID) }
+    private var agent: any CodingAgent { model.agent(forID: agentID, projectID: projectID) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("New Session").font(.title3.bold())
-            Form {
-                Picker("Project", selection: $projectID) {
-                    ForEach(model.state.projects) { p in
-                        Text(p.name).tag(Optional(p.id))
-                    }
-                }
-                TextField("Name", text: $name)
-                Picker("Agent", selection: $agentID) {
-                    ForEach(model.enabledAgents, id: \.agentID) { agent in
-                        Text(agent.displayName).tag(agent.agentID)
-                    }
-                }
-                Picker("Model", selection: $model_) {
-                    ForEach(agent.models) { m in Text(m.title).tag(m.id) }
-                    Text("Other…").tag(Optional(customTag))
-                }
-                if model_ == customTag {
-                    TextField("Model ID", text: $customModel, prompt: Text(agent.agentID == KimiCodeAgent.id
-                            ? "e.g. kimi-code/k3" : "e.g. claude-opus-5-5"))
-                }
-                Picker("Permissions", selection: $permissionMode) {
-                    ForEach(agent.permissionModes, id: \.self) { Text($0).tag($0) }
-                }
-                Toggle("Save to the no-task archive", isOn: $archivesNoTask)
-                    .help("Copies of the hook log and the agent transcript in .artel/no-task/, so you can review the session later or add it to the board. Kept for 7 days.")
-            }
-            .formStyle(.grouped)
-            .scrollDisabled(true)
-            .fixedSize(horizontal: false, vertical: true)
-            .onChange(of: agentID) { _, _ in applyAgentDefaults() }
-
-            Text("First prompt (optional)").font(.callout)
-            MarkdownEditor(text: $prompt).frame(minHeight: 120)
-
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
+                Text(isTerminal ? "New Terminal" : "New Session").font(.headline)
                 Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Launch") { start() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(projectID == nil || (model_ == customTag && customModel.trimmingCharacters(in: .whitespaces).isEmpty))
+                Picker("Kind", selection: $kind) {
+                    Label("Agent Session", systemImage: "asterisk").tag(SessionKind.agent)
+                    Label("Terminal", systemImage: "apple.terminal").tag(SessionKind.terminal)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                .help("An agent session, or a login shell in the project folder")
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
+            .padding(.bottom, 14)
+
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
+                GridRow {
+                    fieldLabel("Project")
+                    Picker("Project", selection: $projectID) {
+                        ForEach(model.state.projects) { p in
+                            Label { Text(p.name) } icon: { Image(nsImage: ProjectPalette.menuImage(for: p)) }
+                                .tag(Optional(p.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .buttonSizing(.flexible)
+                    .frame(width: Self.pickerWidth)
+                    fieldLabel("Name").padding(.leading, 14)
+                    TextField("Name", text: $name, prompt: Text(isTerminal ? "Terminal name" : "Session name"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+                if isTerminal {
+                    let profiles = model.state.settings.terminalProfiles
+                    let profile = profiles.resolve(profileID)
+                    GridRow {
+                        fieldLabel("Profile")
+                        Picker("Profile", selection: Binding(get: { profile.id }, set: { profileID = $0 })) {
+                            ForEach(profiles.items) { item in Text(item.name).tag(item.id) }
+                        }
+                        .labelsHidden()
+                        .buttonSizing(.flexible)
+                        .frame(width: Self.pickerWidth)
+                        fieldLabel("Shell").padding(.leading, 14)
+                        Text(profile.shell(loginShell: cachedLoginShell))
+                            .font(.callout.monospaced()).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                } else {
+                    agentRows
+                }
+                if model.layout(ofTab: model.selectedTabID) != nil {
+                    GridRow {
+                        fieldLabel("Split")
+                        Picker("Split", selection: $splitAxis) {
+                            Text("Auto").tag(SplitAxis?.none)
+                            Text("Right").tag(SplitAxis?.some(.horizontal))
+                            Text("Below").tag(SplitAxis?.some(.vertical))
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: Self.pickerWidth)
+                        .help("Where the new pane goes: next to the focused pane (Auto splits its longer side)")
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .onChange(of: agentID) { _, _ in applyAgentDefaults() }
+            .onChange(of: kind) { old, _ in applyKindDefaults(old) }
+
+            if !isTerminal {
+                HStack(spacing: 4) {
+                    Text("First prompt:")
+                    Text("optional, sent as the first message").foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 6)
+                MarkdownEditor(text: $prompt)
+                    .frame(minHeight: 140)
+                    .padding(.horizontal, 20)
+            }
+
+            Divider().padding(.top, 16)
+            HStack(spacing: 8) {
+                Text(projectPath).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .help(isTerminal ? "The terminal opens in this folder" : "The session starts in this folder")
+                Spacer(minLength: 12)
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(isTerminal ? "Open" : "Launch") { start() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(projectID == nil || (!isTerminal && model_ == customTag
+                        && customModel.trimmingCharacters(in: .whitespaces).isEmpty))
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
-        .padding(20)
-        .frame(width: 560)
+        .controlSize(.regular)
+        .frame(width: 640)
         .onAppear {
+            cachedLoginShell = model.loginShell
             projectID = request.projectID ?? model.state.projects.first?.id
-            agentID = model.state.settings.effectiveDefaultAgentID
+            kind = request.kind
+            agentID = request.agentID ?? model.suggestedAgentID
             archivesNoTask = model.state.settings.archiveNoTaskSessions
+            splitAxis = request.placement.axis
             applyProjectDefaults()
         }
         .onChange(of: projectID) { _, _ in applyProjectDefaults() }
     }
 
+    @ViewBuilder private var agentRows: some View {
+        GridRow {
+            fieldLabel("Agent")
+            Picker("Agent", selection: $agentID) {
+                ForEach(model.enabledAgents(for: projectID), id: \.agentID) { agent in
+                    Text(agent.displayName).tag(agent.agentID)
+                }
+            }
+            .labelsHidden()
+            .buttonSizing(.flexible)
+            .frame(width: Self.pickerWidth)
+            fieldLabel("Model").padding(.leading, 14)
+            HStack(spacing: 6) {
+                Picker("Model", selection: $model_) {
+                    ForEach(agent.models) { m in Text(m.title).tag(m.id) }
+                    Divider()
+                    Text("Other…").tag(Optional(customTag))
+                }
+                .labelsHidden()
+                .buttonSizing(.flexible)
+                .frame(maxWidth: model_ == customTag ? 110 : .infinity)
+                if model_ == customTag {
+                    TextField("Model ID", text: $customModel, prompt: Text(agent.models.compactMap(\.id).first ?? ""))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+        }
+        GridRow {
+            fieldLabel("Permissions")
+            Picker("Permissions", selection: $permissionMode) {
+                ForEach(agent.permissionModes, id: \.self) { Text($0).tag($0) }
+            }
+            .labelsHidden()
+            .buttonSizing(.flexible)
+            .frame(width: Self.pickerWidth)
+            Toggle("Save to the no-task archive", isOn: $archivesNoTask)
+                .toggleStyle(.checkbox)
+                .padding(.leading, 14)
+                .gridCellColumns(2)
+                .help("Copies of the hook log and the agent transcript in .artel/no-task/, so you can review the session later or add it to the board. Kept for 7 days.")
+        }
+    }
+
+    private func fieldLabel(_ title: String) -> some View {
+        Text("\(title):").gridColumnAlignment(.leading).fixedSize()
+    }
+
+    private var projectPath: String {
+        guard let p = projectID.flatMap({ model.project($0) }) else { return "" }
+        return (p.path as NSString).abbreviatingWithTildeInPath
+    }
+
     private func applyAgentDefaults() {
-        // Switching agents: the model and mode lists differ, so reset the selection.
-        permissionMode = agent.permissionModes.contains(permissionMode) ? permissionMode
-            : (agent.permissionModes.first ?? "auto")
-        let preset = projectID.flatMap({ model.project($0) })?.defaultModel
-            ?? model.state.settings.defaultModel(for: agentID)
-        applyPreset(preset)
+        let project = projectID.flatMap { model.project($0) }
+        permissionMode = agent.permissionMode(for: agent.defaultPermissionMode ?? project?.permissionMode ?? "auto")
+        applyPreset(project?.defaultModel(for: agentID) ?? model.defaultModel(for: agentID, projectID: projectID))
+    }
+
+    private func defaultName(_ kind: SessionKind, in project: Project) -> String {
+        kind == .terminal ? model.nextTerminalName(for: project) : model.nextSessionName(for: project)
+    }
+
+    private func applyKindDefaults(_ old: SessionKind) {
+        guard let p = projectID.flatMap({ model.project($0) }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty || trimmed == defaultName(old, in: p) { name = defaultName(kind, in: p) }
     }
 
     private func applyProjectDefaults() {
         guard let p = projectID.flatMap({ model.project($0) }) else { return }
-        name = model.nextSessionName(for: p)
-        permissionMode = agent.permissionModes.contains(p.permissionMode) ? p.permissionMode
-            : (agent.permissionModes.first ?? "auto")
-        applyPreset(p.defaultModel ?? model.state.settings.defaultModel(for: agentID))
+        name = defaultName(kind, in: p)
+        applyAgentDefaults()
     }
 
     private func applyPreset(_ preset: String?) {
@@ -184,10 +305,19 @@ struct NewSessionSheet: View {
         guard let p = projectID.flatMap({ model.project($0) }) else { return }
         let chosen = model_ == customTag ? customModel.trimmingCharacters(in: .whitespaces) : model_
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        if isTerminal {
+            let anchor = request.placement.target.flatMap { model.record($0) }
+            model.startTerminal(project: p, cwd: anchor?.projectID == p.id ? anchor?.cwd : nil,
+                                name: trimmedName.isEmpty ? nil : trimmedName, profileID: profileID,
+                                placement: PanePlacement(axis: splitAxis, target: request.placement.target))
+            dismiss()
+            return
+        }
         model.startSession(project: p, name: trimmedName.isEmpty ? model.nextSessionName(for: p) : trimmedName,
                            model: chosen, permissionMode: permissionMode,
                            prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines), agentID: agentID,
-                           archivesNoTask: archivesNoTask)
+                           archivesNoTask: archivesNoTask,
+                           placement: PanePlacement(axis: splitAxis, target: request.placement.target))
         dismiss()
     }
 }
@@ -198,6 +328,7 @@ struct ProjectSettingsSheet: View {
     @State var project: Project
 
     var body: some View {
+        let isGit = model.isGitRepository(project)
         VStack(alignment: .leading, spacing: 12) {
             Text("Project Settings").font(.title3.bold())
             Form {
@@ -207,21 +338,25 @@ struct ProjectSettingsSheet: View {
                 LabeledContent("Color") {
                     ColorSwatches(selection: $project.colorIndex)
                 }
-                Picker("Permission Mode", selection: $project.permissionMode) {
+                Picker("Permission Mode", selection: Binding(
+                    get: { model.agent.permissionMode(for: project.permissionMode) },
+                    set: { project.permissionMode = $0 })) {
                     ForEach(model.agent.permissionModes, id: \.self) { Text($0).tag($0) }
                 }
-                Picker("Default Model", selection: $project.defaultModel) {
+                Picker("Default Model", selection: Binding(
+                    get: { project.defaultModel(for: model.agent.agentID) },
+                    set: { project.defaultModel = $0 })) {
                     ForEach(model.agent.models) { m in Text(m.title).tag(m.id) }
                 }
                 TextField("Task Prefix", text: $project.taskPrefix)
-                if project.isGitRepository {
+                if isGit {
                     TextField("Base Branch", text: Binding(get: { project.baseBranch ?? "" },
                                                              set: { project.baseBranch = $0.isEmpty ? nil : $0 }),
                               prompt: Text("current repository branch"))
                 }
                 EditorSettingRow(editorPath: $project.editorPath)
                 DocsFolderRow(project: $project)
-                if project.isGitRepository {
+                if isGit {
                     Toggle("Keep .artel/ in git", isOn: $project.storeArtelInGit)
                         .help("When off, .artel/ is added to the project's .gitignore")
                 } else {
@@ -242,7 +377,7 @@ struct ProjectSettingsSheet: View {
                 Button("Save") {
                     project.name = project.name.trimmingCharacters(in: .whitespaces)
                     project.taskPrefix = project.taskPrefix.trimmingCharacters(in: .whitespaces).uppercased()
-                    if project.taskPrefix.isEmpty { project.taskPrefix = "ARTEL" }
+                    if project.taskPrefix.isEmpty { project.taskPrefix = Project.defaultTaskPrefix }
                     if !project.name.isEmpty { model.updateProject(project) }
                     dismiss()
                 }
@@ -254,7 +389,6 @@ struct ProjectSettingsSheet: View {
     }
 }
 
-/// Project icon: an emoji typed, pasted or picked from the system Emoji & Symbols palette; replaces the letter badge.
 private struct ProjectIconRow: View {
     @Binding var project: Project
     @State private var draft = ""
@@ -267,14 +401,12 @@ private struct ProjectIconRow: View {
                     .frame(width: 60)
                     .focused($focused)
                     .onChange(of: draft) { _, text in
-                        // Keep one emoji: the newest one typed or picked, else nothing.
                         let icon = Project.normalizedIcon(text.last.map(String.init)) ?? Project.normalizedIcon(text)
                         project.icon = icon
                         if (icon ?? "") != text { draft = icon ?? "" }
                     }
                 Button("Choose…") {
                     focused = true
-                    // The palette inserts into the focused field.
                     DispatchQueue.main.async { NSApp.orderFrontCharacterPalette(nil) }
                 }
                 if project.icon != nil {
@@ -326,7 +458,6 @@ struct InstallSheet: View {
     }
 }
 
-/// Project colour: a row of swatches, the chosen one ringed. Names are read by VoiceOver.
 struct ColorSwatches: View {
     @Binding var selection: Int
 
@@ -353,22 +484,29 @@ struct ColorSwatches: View {
     }
 }
 
-/// Project settings: where the project's documentation lives. Stored in Artel's state only, never in the project.
 private struct DocsFolderRow: View {
     @Binding var project: Project
+    @State private var detectedFolder: String?
 
     var body: some View {
-        let detected = DocsSite.detect(root: project.url)
         LabeledContent("Documentation") {
             HStack {
                 TextField("", text: Binding(get: { project.docsFolder ?? "" },
                                             set: { project.docsFolder = $0.isEmpty ? nil : DocsSite.normalizeFolder($0, root: project.url) ?? project.docsFolder }),
-                          prompt: Text(detected.map { "\($0) (detected)" } ?? "docs"))
+                          prompt: Text(detectedFolder.map { "\($0) (detected)" } ?? "docs"))
                     .font(.body.monospaced())
                 Button("Choose…") { choose() }
             }
         }
-        .help("The folder with documentation pages inside the project. Leave empty to detect it automatically (docs/, documentation/, website/docs). Stored only in Artel's settings on this Mac.")
+        .help("The folder with documentation pages inside the project. Leave empty to detect it automatically (docs/, documentation/, website/docs). Stored only in Adel's settings on this Mac.")
+        .task(id: project.id) {
+            let root = project.url
+            let detected = await Task.detached(priority: .userInitiated) {
+                DocsSite.detect(root: root)
+            }.value
+            guard !Task.isCancelled else { return }
+            detectedFolder = detected
+        }
     }
 
     private func choose() {

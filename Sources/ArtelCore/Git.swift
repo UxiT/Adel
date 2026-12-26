@@ -1,6 +1,5 @@
 import Foundation
 
-/// Git operations Artel needs: worktrees per task and committing `.artel/`.
 public struct Git: Sendable {
     public let executable: String
     public let environment: [String: String]
@@ -36,8 +35,6 @@ public struct Git: Sendable {
         (try? git(["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"], in: repo))?.ok ?? false
     }
 
-    /// Creates (or reuses) the task's worktree. The task folder (`taskDir`, `.artel`) is excluded via sparse-checkout so the agent
-    /// can't edit a stale copy of the task files and merges never conflict on them.
     public func ensureWorktree(repo: String, path: String, branch: String, base: String, taskDir: String) throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: (path as NSString).appendingPathComponent(".git")) { return }
@@ -54,13 +51,11 @@ public struct Git: Sendable {
         try check(git(["sparse-checkout", "set", "--no-cone", "/*", "!/\(taskDir)/"], in: path), "git sparse-checkout")
     }
 
-    /// `git status --porcelain` limited to the task folder (`taskDir`, `.artel`).
     public func artelChanges(repo: String, taskDir: String) -> [String] {
         guard let r = try? git(["status", "--porcelain", "--untracked-files=all", "--", taskDir], in: repo), r.ok else { return [] }
         return r.stdout.split(whereSeparator: \.isNewline).map(String.init)
     }
 
-    /// Commits only the task folder (`taskDir`, `.artel`), leaving whatever else the operator staged untouched.
     public func commitArtel(repo: String, taskDir: String, message: String) throws {
         try check(git(["add", "--all", "--", taskDir], in: repo), "git add")
         try check(git(["commit", "--only", "-m", message, "--", taskDir], in: repo), "git commit")
@@ -71,7 +66,58 @@ public struct Git: Sendable {
     }
 }
 
-/// Where a task's worktree lives: `~/.artel/worktrees/<project>-<short id>/<TASK>`.
+public struct TaskCommitPreview: Sendable {
+    public struct File: Sendable {
+        public let line: String
+        public let status: String
+        public let path: String
+        public let previousPath: String?
+
+        fileprivate init(_ line: String) {
+            self.line = line
+            status = line.prefix(2).trimmingCharacters(in: .whitespaces)
+            let value = String(line.dropFirst(3))
+            if status.contains("R") || status.contains("C") {
+                let paths = value.components(separatedBy: " -> ")
+                previousPath = paths.count == 2 ? Self.unquote(paths[0]) : nil
+                path = paths.count == 2 ? Self.unquote(paths[1]) : value
+            } else {
+                previousPath = nil
+                path = Self.unquote(value)
+            }
+        }
+
+        private static func unquote(_ value: String) -> String {
+            guard value.first == "\"", value.last == "\"", !value.contains("\\") else { return value }
+            return String(value.dropFirst().dropLast())
+        }
+    }
+
+    public let taskDir: String
+    public let directory: String
+    public let files: [File]
+
+    public init(taskDir: String, changes: [String]) {
+        self.taskDir = taskDir
+        files = changes.map(File.init)
+        var folder = files.first?.path.split(separator: "/").dropLast().joined(separator: "/") ?? taskDir
+        if !folder.hasPrefix(taskDir + "/") { folder = taskDir }
+        for file in files {
+            if folder == taskDir { break }
+            while folder != taskDir && (!file.path.hasPrefix(folder + "/") ||
+                file.previousPath.map({ !$0.hasPrefix(folder + "/") }) == true) {
+                folder = (folder as NSString).deletingLastPathComponent
+            }
+        }
+        directory = folder
+    }
+
+    public func displayPath(_ path: String) -> String {
+        guard path.hasPrefix(directory + "/") else { return path }
+        return String(path.dropFirst(directory.count + 1))
+    }
+}
+
 public enum WorktreeLayout {
     public static var root: URL {
         if let override = ProcessInfo.processInfo.environment["ARTEL_WORKTREES"], !override.isEmpty {
@@ -90,7 +136,6 @@ public enum WorktreeLayout {
     }
 }
 
-/// Keeps the project's `.gitignore` in line with the "store .artel in git" setting.
 public enum ArtelGitignore {
     public static func apply(storeInGit: Bool, project: Project) throws {
         let line = "/\(TaskStore.dirName(project))/"

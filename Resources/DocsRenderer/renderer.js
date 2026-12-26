@@ -1,13 +1,9 @@
-// Markdown preview of Artel: markdown-it with Docusaurus-style admonitions, KaTeX math, Mermaid and Excalidraw
-// diagrams, highlight.js code. The native side calls `artel.render(options)` and listens on the `artel` message
-// handler for links, the selection (with source lines) and readiness.
 (function () {
   'use strict';
 
   const post = (msg) => {
-    try { window.webkit.messageHandlers.artel.postMessage(msg); } catch (e) { /* outside WKWebView */ }
+    try { window.webkit.messageHandlers.artel.postMessage(msg); } catch (e) {}
   };
-  // Errors reach the debug log of the app ($ARTEL_DEBUG_LOG).
   const consoleError = console.error.bind(console);
   console.error = (...args) => {
     consoleError(...args);
@@ -24,13 +20,12 @@
     typographer: false,
     highlight(code, lang) {
       if (lang && window.hljs && hljs.getLanguage(lang)) {
-        try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (e) { /* plain */ }
+        try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (e) {}
       }
       return '';
     },
   });
 
-  // Source lines on every block, so a selection in the preview maps back to the file.
   md.core.ruler.push('artel_source_lines', (state) => {
     for (const t of state.tokens) {
       if (t.map && t.nesting >= 0 && t.type !== 'inline') {
@@ -40,7 +35,6 @@
     }
   });
 
-  // Heading anchors, Docusaurus-like: lower case, punctuation dropped, spaces → "-", duplicates numbered.
   const slugify = (s) => s.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').replace(/\s+/g, '-');
   md.core.ruler.push('artel_anchors', (state) => {
     const seen = {};
@@ -55,7 +49,6 @@
     }
   });
 
-  // GitHub task lists: "- [ ] item" / "- [x] item".
   md.core.ruler.push('artel_tasks', (state) => {
     const tokens = state.tokens;
     for (let i = 2; i < tokens.length; i++) {
@@ -71,7 +64,6 @@
     }
   });
 
-  // Math: $inline$, $$display$$ (inline or as a block).
   function mathInline(state, silent) {
     const src = state.src;
     const start = state.pos;
@@ -138,7 +130,6 @@
   md.renderer.rules.math_block = (tokens, idx, opts, env, self) =>
     `<div class="math"${self.renderAttrs(tokens[idx])}>${katexHTML(tokens[idx].content, true)}</div>\n`;
 
-  // Docusaurus admonitions: ":::note Title" / ":::tip[Title]" … ":::".
   const admonitions = {
     note: 'Note', tip: 'Tip', info: 'Info', warning: 'Warning', caution: 'Caution',
     danger: 'Danger', important: 'Important', success: 'Success',
@@ -158,7 +149,6 @@
     });
   }
 
-  // Fenced diagrams and math.
   const defaultFence = md.renderer.rules.fence;
   md.renderer.rules.fence = (tokens, idx, opts, env, self) => {
     const t = tokens[idx];
@@ -176,7 +166,6 @@
     return defaultFence(tokens, idx, opts, env, self);
   };
 
-  // ![alt](diagram.excalidraw) embeds the drawing.
   const defaultImage = md.renderer.rules.image;
   md.renderer.rules.image = (tokens, idx, opts, env, self) => {
     const src = tokens[idx].attrGet('src') || '';
@@ -186,7 +175,6 @@
     return defaultImage(tokens, idx, opts, env, self);
   };
 
-  // MDX: import/export lines are code, not content.
   function stripMDX(text) {
     let fence = false;
     return text.split('\n').map((line) => {
@@ -195,8 +183,6 @@
       return line;
     }).join('\n');
   }
-
-  // MARK: Diagrams
 
   let mermaidLoading = null;
   function loadMermaid() {
@@ -246,14 +232,12 @@
     }
   }
 
-  // Excalidraw's own export (the optional Excalidraw download, see ExcalidrawAddon.swift). null = not available.
   let excalidrawModule = null;
   let excalidrawModuleURL = null;
   function loadExcalidrawModule(url) {
     if (!url) return Promise.resolve(null);
     if (url !== excalidrawModuleURL) {
       excalidrawModuleURL = url;
-      // Its fonts are served from the same folder.
       window.EXCALIDRAW_ASSET_PATH = url.replace(/[^/]*$/, '');
       excalidrawModule = import(url).catch((e) => { console.error('excalidraw module', e); return null; });
     }
@@ -286,7 +270,6 @@
         block.innerHTML = '';
         block.appendChild(svg);
         if (block.dataset.url) {
-          // Like Obsidian: a click opens the drawing (to edit it).
           block.classList.add('linked');
           block.title = 'Open the drawing';
           block.addEventListener('click', () => post({ type: 'link', href: block.dataset.url }));
@@ -296,8 +279,6 @@
       }
     }
   }
-
-  // MARK: Search highlight
 
   function highlightText(root, query) {
     const words = (query || '').split(/\s+/).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
@@ -328,8 +309,6 @@
     }
     if (first) first.scrollIntoView({ block: 'center' });
   }
-
-  // MARK: Rendering
 
   let lastOptions = null;
 
@@ -364,8 +343,6 @@
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
     if (lastOptions && document.querySelector('.mermaid-block, .excalidraw-block')) render({ ...lastOptions, keepScroll: true, highlight: null });
   });
-
-  // MARK: Native bridge
 
   document.addEventListener('click', (e) => {
     const a = e.target.closest('a');

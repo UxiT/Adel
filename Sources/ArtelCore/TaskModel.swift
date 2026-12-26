@@ -17,7 +17,6 @@ public enum TaskStatus: String, Codable, CaseIterable, Sendable, Identifiable {
 
     public var isClosed: Bool { self == .done }
 
-    /// Sort order in the task list: active work first, closed last.
     public var sortRank: Int {
         switch self {
         case .inProgress: 0
@@ -26,8 +25,6 @@ public enum TaskStatus: String, Codable, CaseIterable, Sendable, Identifiable {
         }
     }
 
-    /// Reads current and legacy values: the old workflow stages (plan, review, testing…) count as
-    /// work in progress, a cancelled task as closed.
     public init?(stored raw: String) {
         switch raw {
         case "new": self = .new
@@ -46,13 +43,10 @@ public enum TaskStatus: String, Codable, CaseIterable, Sendable, Identifiable {
     }
 }
 
-/// A task: `.artel/tasks/<ID>-<slug>/task.md` (YAML-ish frontmatter + markdown body).
 public struct ArtelTask: Equatable, Identifiable, Sendable {
-    /// Globally unique: tasks of different projects may share an id like `ARTEL-1`.
     public var id: String { "\(projectID.uuidString)/\(taskID)" }
 
     public var projectID: UUID
-    /// Folder holding task.md, attachments and logs.
     public var directory: URL
 
     public var taskID: String
@@ -60,15 +54,12 @@ public struct ArtelTask: Equatable, Identifiable, Sendable {
     public var status: TaskStatus
     public var agent: String
     public var model: String?
-    /// Set once the task got its own git worktree; nil = it runs in the project checkout.
     public var branch: String?
     public var worktree: String?
     public var sessions: [String]
     public var created: Date
     public var updated: Date
-    /// Markdown after the frontmatter — the prompt.
     public var body: String
-    /// Frontmatter keys Artel doesn't know, kept verbatim.
     public var extraFrontmatter: [String]
 
     public init(projectID: UUID, directory: URL, taskID: String, title: String, status: TaskStatus = .new,
@@ -114,10 +105,7 @@ public struct ArtelTask: Equatable, Identifiable, Sendable {
     }
 }
 
-// MARK: - task.md format
-
 public enum TaskFile {
-    // ISO8601DateFormatter is thread-safe once configured.
     nonisolated(unsafe) static let dateFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
@@ -186,7 +174,6 @@ public enum TaskFile {
 
     static let knownKeys: Set<String> = ["id", "title", "project", "status", "agent", "model", "branch", "worktree",
                                          "sessions", "created", "updated"]
-    /// Keys of the removed plan/review/testing workflow: dropped when the task is rewritten.
     static let obsoleteKeys: Set<String> = ["priority", "depends_on", "review", "testing", "iteration",
                                             "awaiting_agent", "merge_conflict"]
 
@@ -202,7 +189,6 @@ public enum TaskFile {
     }
 
     static func stripComment(_ value: String) -> String {
-        // `key: value  # comment` — only when the value isn't quoted.
         guard !value.hasPrefix("\""), !value.hasPrefix("'"), let hash = value.range(of: " #") else { return value }
         return value[..<hash.lowerBound].trimmingCharacters(in: .whitespaces)
     }
@@ -230,9 +216,6 @@ public enum TaskFile {
 }
 
 extension ArtelTask {
-    /// Three-way merge of a task edited in memory (`local`) with the file on disk (`disk`), both
-    /// derived from `base`. Fields the operator changed in Artel win; everything else takes the disk
-    /// value, so edits made to task.md outside Artel aren't overwritten by a pending editor save.
     public static func merged(local: ArtelTask, base: ArtelTask, disk: ArtelTask) -> ArtelTask {
         var out = disk
         func pick<T: Equatable>(_ kp: WritableKeyPath<ArtelTask, T>) {

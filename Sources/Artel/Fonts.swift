@@ -1,19 +1,23 @@
 import AppKit
 import ArtelCore
+import CoreText
 import Observation
 import SwiftUI
 
-/// Current font settings, readable from views and AppKit code without the app model.
-/// `AppModel` keeps it in sync with `state.settings.fonts`.
 @MainActor
 @Observable
 final class AppFonts {
     static let shared = AppFonts()
     var settings = FontSettings()
+
+    init() {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+            FontFamilies.prewarm()
+        }
+    }
 }
 
 extension FontChoice {
-    /// The font, falling back to the system (monospaced) font if the family is missing.
     func nsFont(monospaced: Bool, weight: NSFont.Weight = .regular) -> NSFont {
         let size = CGFloat(size)
         if let family, let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size) {
@@ -30,16 +34,64 @@ extension FontChoice {
 }
 
 enum FontFamilies {
-    /// All installed families, alphabetically.
-    @MainActor static let all: [String] = NSFontManager.shared.availableFontFamilies
-        .filter { !$0.hasPrefix(".") }
-        .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    private static let lock = NSLock()
+    private static var cachedAll: [String]?
+    private static var cachedMonospaced: [String]?
+    private static var prewarming = false
 
-    /// Families with fixed-pitch faces (for terminals and code).
-    @MainActor static let monospaced: [String] = {
-        let names = NSFontManager.shared.availableFontNames(with: .fixedPitchFontMask) ?? []
-        let families = Set(names.compactMap { NSFont(name: $0, size: 12)?.familyName })
-        return families.filter { !$0.hasPrefix(".") }
+    @MainActor static var all: [String] {
+        if let cached = lock.withLock({ cachedAll }) { return cached }
+        let families = loadAll()
+        lock.withLock { cachedAll = families }
+        return families
+    }
+
+    @MainActor static var monospaced: [String] {
+        if let cached = lock.withLock({ cachedMonospaced }) { return cached }
+        let families = loadMonospaced()
+        lock.withLock { cachedMonospaced = families }
+        return families
+    }
+
+    static func prewarm() {
+        let shouldStart: Bool = lock.withLock {
+            guard !prewarming, cachedMonospaced == nil || cachedAll == nil else { return false }
+            prewarming = true
+            return true
+        }
+        guard shouldStart else { return }
+        DispatchQueue.global(qos: .utility).async {
+            if lock.withLock({ cachedMonospaced == nil }) {
+                let mono = loadMonospaced()
+                lock.withLock { cachedMonospaced = mono }
+            }
+            if lock.withLock({ cachedAll == nil }) {
+                let allFamilies = loadAll()
+                lock.withLock { cachedAll = allFamilies }
+            }
+            lock.withLock { prewarming = false }
+        }
+    }
+
+    private static func loadAll() -> [String] {
+        ((CTFontManagerCopyAvailableFontFamilyNames() as? [String]) ?? [])
+            .filter { !$0.hasPrefix(".") }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }()
+    }
+
+    private static func loadMonospaced() -> [String] {
+        let traits: [CFString: Any] = [kCTFontSymbolicTrait: CTFontSymbolicTraits.traitMonoSpace.rawValue]
+        let descriptor = CTFontDescriptorCreateWithAttributes([kCTFontTraitsAttribute: traits] as CFDictionary)
+        let mandatory = Set([kCTFontTraitsAttribute as String]) as CFSet
+        let matched = (CTFontDescriptorCreateMatchingFontDescriptors(descriptor, mandatory) as? [CTFontDescriptor]) ?? []
+        var families = Set<String>()
+        families.reserveCapacity(matched.count)
+        for item in matched {
+            if let family = CTFontDescriptorCopyAttribute(item, kCTFontFamilyNameAttribute) as? String,
+               !family.hasPrefix(".") {
+                families.insert(family)
+            }
+        }
+        return families.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
 }

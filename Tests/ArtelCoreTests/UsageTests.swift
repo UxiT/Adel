@@ -2,6 +2,18 @@ import Foundation
 import Testing
 @testable import ArtelCore
 
+@Suite struct LimitMeterTests {
+    @Test func sidebarSegments() {
+        let cases: [(Double, Int)] = [
+            (-1, 0), (0, 0), (2, 1), (42, 5), (50, 6), (75, 9), (99, 11), (100, 12), (101, 12)
+        ]
+        for (used, filled) in cases {
+            let window = LimitWindow(id: "weekly", label: "Week", shortLabel: "7d", usedPercent: used, resetsAt: nil)
+            #expect(window.usedSegments(outOf: 12) == filled)
+        }
+    }
+}
+
 @Suite struct UsageParsing {
     @Test func parsesWindows() throws {
         let json = """
@@ -15,7 +27,7 @@ import Testing
         #expect(w.map(\.id) == ["session", "weekly", "weekly-sonnet"])
         #expect(w[0].usedPercent == 62.5 && w[0].remainingPercent == 37.5)
         #expect(w[0].resetsAt != nil && w[1].resetsAt != nil)
-        #expect(w[2].usedPercent == 100 && w[2].resetsAt == nil)  // clamped
+        #expect(w[2].usedPercent == 100 && w[2].resetsAt == nil)
         #expect(throws: (any Error).self) { try ClaudeUsage.parseUsage(Data("[]".utf8)) }
     }
 
@@ -37,6 +49,18 @@ import Testing
         let r = ClaudeUsage.request(ClaudeUsage.usageURL, token: "abc")
         #expect(r.value(forHTTPHeaderField: "Authorization") == "Bearer abc")
         #expect(r.value(forHTTPHeaderField: "anthropic-beta") == "oauth-2025-04-20")
+    }
+
+    @Test func parseDateIsThreadSafeUnderConcurrentCalls() async {
+        await withTaskGroup(of: Bool.self) { group in
+            for i in 0..<32 {
+                group.addTask {
+                    let s = i % 2 == 0 ? "2026-11-05T15:00:00.123Z" : "2026-11-10T00:00:00Z"
+                    return ClaudeUsage.parseDate(s) != nil
+                }
+            }
+            for await ok in group { #expect(ok) }
+        }
     }
 }
 
@@ -106,11 +130,98 @@ import Testing
     }
 }
 
+@Suite struct CodexUsageTests {
+    @Test func parsesAccountAndModelWindowsWithoutRepeatingTheDefault() throws {
+        let json = """
+        {"rateLimits":{"limitId":"codex","primary":{"usedPercent":1}},
+         "rateLimitsByLimitId":{
+           "codex":{"limitId":"codex","planType":"plus",
+                    "primary":{"usedPercent":62.5,"windowDurationMins":300,"resetsAt":1800000000},
+                    "secondary":{"usedPercent":31,"windowDurationMins":10080,"resetsAt":null}},
+           "other":{"limitName":"Other","primary":{"usedPercent":104,"windowDurationMins":60}}
+         }}
+        """
+        let result = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let usage = try CodexUsage.parseUsage(result)
+        #expect(usage.plan == "plus")
+        #expect(usage.windows.map(\.id) == ["session", "weekly", "other:session"])
+        #expect(usage.windows.map(\.shortLabel) == ["5h", "7d", "1h"])
+        #expect(usage.windows.map(\.usedPercent) == [62.5, 31, 100])
+        #expect(usage.windows.first?.resetsAt == Date(timeIntervalSince1970: 1_800_000_000))
+        #expect(usage.windows.last?.label == "Other · 1h")
+    }
+
+    @Test func handlesSingleWindowAndMissingLimits() throws {
+        let usage = try CodexUsage.parseUsage(["rateLimits": [
+            "primary": NSNull(), "secondary": ["usedPercent": -2.0, "windowDurationMins": 10080]
+        ]])
+        #expect(usage.windows == [LimitWindow(id: "weekly", label: "Week", shortLabel: "7d", usedPercent: 0, resetsAt: nil)])
+        #expect(try CodexUsage.parseUsage(["rateLimits": ["primary": NSNull()]]).windows.isEmpty)
+        #expect(throws: CodexUsage.Failure.unavailable) { try CodexUsage.parseUsage([:]) }
+    }
+
+    private func readFromCLI(_ response: String, timeout: TimeInterval = 5) throws -> CodexUsage {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("codex-limits-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let cli = home.appendingPathComponent("codex")
+        let script = """
+        #!/bin/sh
+        set -eu
+        test "$1" = app-server
+        test "$CODEX_HOME/codex" = "$0"
+        read -r line
+        case "$line" in *'"initialize"'*) ;; *) exit 1 ;; esac
+        echo '{"id":1,"result":{}}'
+        read -r line
+        case "$line" in *'"initialized"'*) ;; *) exit 1 ;; esac
+        read -r line
+        case "$line" in *'"account/rateLimits/read"'*) ;; *) exit 1 ;; esac
+        echo '{"method":"account/updated","params":{}}'
+        \(response)
+        """
+        try script.write(to: cli, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+        return try CodexUsage.read(executable: cli.path, environment: ["CODEX_HOME": home.path], timeout: timeout)
+    }
+
+    @Test func readsCLIReplyAcrossWrites() throws {
+        let usage = try readFromCLI("""
+        printf '%s' '{"id":2,"result":{"rateLimits":{"primary":'
+        echo '{"usedPercent":17,"windowDurationMins":15}}}}'
+        """)
+        #expect(usage.windows.map(\.usedPercent) == [17])
+        #expect(usage.windows.first?.shortLabel == "15m")
+    }
+
+    @Test func distinguishesSignInFromServiceErrorsAndTimeouts() {
+        #expect(throws: CodexUsage.Failure.signInRequired) {
+            try readFromCLI(#"echo '{"id":2,"error":{"code":-32600,"message":"chatgpt authentication required to read rate limits"}}'"#)
+        }
+        #expect(throws: CodexUsage.Failure.unavailable) {
+            try readFromCLI(#"echo '{"id":2,"error":{"code":-32001,"message":"Server overloaded"}}'"#)
+        }
+        #expect(throws: CodexUsage.Failure.timedOut) {
+            try readFromCLI("read -r line", timeout: 0.2)
+        }
+    }
+}
+
 @Suite struct LimitVisibilitySettings {
-    @Test func legacySettingsShowBothAgents() throws {
+    @Test func legacySettingsShowAllAgents() throws {
         let settings = try JSONDecoder.artel.decode(LimitSettings.self, from: Data("{}".utf8))
         #expect(settings.shows(ClaudeCodeAgent.id))
         #expect(settings.shows(KimiCodeAgent.id))
+        #expect(settings.shows(CodexAgent.id))
+    }
+
+    @Test func existingSelectionGainsCodexOnce() throws {
+        let data = Data(#"{"visibleAgents":["kimi"]}"#.utf8)
+        var settings = try JSONDecoder.artel.decode(LimitSettings.self, from: data)
+        #expect(settings.visibleAgents == [KimiCodeAgent.id, CodexAgent.id])
+        settings.setVisible(CodexAgent.id, false)
+        let decoded = try JSONDecoder.artel.decode(LimitSettings.self, from: JSONEncoder.artel.encode(settings))
+        #expect(decoded.visibleAgents == [KimiCodeAgent.id])
     }
 
     @Test func visibilityRoundTrip() throws {
@@ -134,7 +245,7 @@ import Testing
         let alerted: Set = [LimitAlerts.key(w)]
         #expect(LimitAlerts.due([w], thresholdRemaining: 15, alreadyAlerted: alerted).isEmpty)
         var next = w
-        next.resetsAt = reset.addingTimeInterval(5 * 3600)  // new period → alert again
+        next.resetsAt = reset.addingTimeInterval(5 * 3600)
         #expect(LimitAlerts.due([next], thresholdRemaining: 15, alreadyAlerted: alerted).count == 1)
         var fine = w
         fine.usedPercent = 50
@@ -160,7 +271,7 @@ import Testing
         let t = "A {{x}} B\n{{#y}}Y={{y}}{{/y}}\n\n\n\n{{#z}}Z{{/z}}C {{unknown}}."
         #expect(PromptTemplate.render(t, ["x": "1", "y": "2"]) == "A 1 B\nY=2\n\nC .")
         #expect(PromptTemplate.render(t, ["x": "1"]) == "A 1 B\n\nC .")
-        #expect(PromptTemplate.render("{{#a}}open", ["a": "1"]) == "open")  // unbalanced tag dropped
+        #expect(PromptTemplate.render("{{#a}}open", ["a": "1"]) == "open")
         #expect(PromptTemplate.render("{{ x }} {{", ["x": "v"]) == "v {{")
     }
 
@@ -171,7 +282,6 @@ import Testing
         let out = TaskPrompt.build(task: task, project: project, worktree: nil,
                                    frame: "[{{task_id}}] {{#worktree}}WT{{/worktree}}{{project}}\n{{task_body}}")
         #expect(out == "[A-1] p\ndo it")
-        // Default frame without a worktree drops the worktree sentence entirely.
         let def = TaskPrompt.build(task: task, project: project, worktree: nil)
         #expect(!def.contains("working directory") && def.hasSuffix("do it"))
     }
@@ -180,7 +290,7 @@ import Testing
 @Suite struct AgentAvailability {
     @Test func allEnabledByDefault() throws {
         let settings = try JSONDecoder.artel.decode(AppSettings.self, from: Data("{}".utf8))
-        #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id, KimiCodeAgent.id])
+        #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id])
         #expect(settings.effectiveDefaultAgentID == ClaudeCodeAgent.id)
     }
 
@@ -190,15 +300,16 @@ import Testing
         #expect(!settings.isAgentEnabled(ClaudeCodeAgent.id))
         #expect(settings.effectiveDefaultAgentID == KimiCodeAgent.id)
         let decoded = try JSONDecoder.artel.decode(AppSettings.self, from: JSONEncoder.artel.encode(settings))
-        #expect(decoded.enabledAgentIDs == [KimiCodeAgent.id])
+        #expect(decoded.enabledAgentIDs == [KimiCodeAgent.id, CodexAgent.id])
     }
 
     @Test func lastAgentStaysEnabled() {
         var settings = AppSettings()
+        settings.setAgentEnabled(CodexAgent.id, false)
         settings.setAgentEnabled(KimiCodeAgent.id, false)
         settings.setAgentEnabled(ClaudeCodeAgent.id, false)
         #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id])
-        settings.disabledAgents = [ClaudeCodeAgent.id, KimiCodeAgent.id]  // hand-edited state.json
+        settings.disabledAgents = [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id]
         #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id])
     }
 }

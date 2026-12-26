@@ -5,6 +5,10 @@ struct TemplateSettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var which = Which.prompt
     @State private var preview = false
+    @State private var frameDraft = PromptTemplate.defaultFrame
+    @State private var taskDraft = ArtelTask.bodyTemplate()
+    @State private var frameSaveTask: Task<Void, Never>?
+    @State private var taskSaveTask: Task<Void, Never>?
 
     enum Which: String, CaseIterable, Identifiable {
         case prompt = "Agent Prompt"
@@ -26,22 +30,91 @@ struct TemplateSettingsView: View {
             }
         }
         .frame(minHeight: 520)
-        .sheet(isPresented: $preview) { PromptPreview(frame: frameBinding.wrappedValue) }
+        .onAppear {
+            frameDraft = model.state.settings.promptFrame ?? PromptTemplate.defaultFrame
+            taskDraft = model.state.settings.taskTemplate ?? ArtelTask.bodyTemplate()
+        }
+        .onChange(of: model.state.settings.promptFrame) { _, updated in
+            guard frameSaveTask == nil else { return }
+            let next = updated ?? PromptTemplate.defaultFrame
+            if frameDraft != next { frameDraft = next }
+        }
+        .onChange(of: model.state.settings.taskTemplate) { _, updated in
+            guard taskSaveTask == nil else { return }
+            let next = updated ?? ArtelTask.bodyTemplate()
+            if taskDraft != next { taskDraft = next }
+        }
+        .onDisappear {
+            flushPendingSaves()
+        }
+        .sheet(isPresented: $preview) { PromptPreview(frame: frameDraft) }
     }
 
     private var frameBinding: Binding<String> {
-        Binding(get: { model.state.settings.promptFrame ?? PromptTemplate.defaultFrame },
-                set: { model.state.settings.promptFrame = $0 == PromptTemplate.defaultFrame ? nil : $0 })
+        Binding(
+            get: { frameDraft },
+            set: { newValue in
+                guard frameDraft != newValue else { return }
+                frameDraft = newValue
+                scheduleFrameCommit(newValue)
+            }
+        )
     }
 
     private var taskBinding: Binding<String> {
-        Binding(get: { model.state.settings.taskTemplate ?? ArtelTask.bodyTemplate() },
-                set: { model.state.settings.taskTemplate = $0 == ArtelTask.bodyTemplate() ? nil : $0 })
+        Binding(
+            get: { taskDraft },
+            set: { newValue in
+                guard taskDraft != newValue else { return }
+                taskDraft = newValue
+                scheduleTaskCommit(newValue)
+            }
+        )
+    }
+
+    private func scheduleFrameCommit(_ value: String) {
+        frameSaveTask?.cancel()
+        frameSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            commitFrame(value)
+        }
+    }
+
+    private func scheduleTaskCommit(_ value: String) {
+        taskSaveTask?.cancel()
+        taskSaveTask = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            commitTask(value)
+        }
+    }
+
+    private func commitFrame(_ value: String) {
+        frameSaveTask?.cancel()
+        frameSaveTask = nil
+        let stored = value == PromptTemplate.defaultFrame ? nil : value
+        if model.state.settings.promptFrame != stored {
+            model.state.settings.promptFrame = stored
+        }
+    }
+
+    private func commitTask(_ value: String) {
+        taskSaveTask?.cancel()
+        taskSaveTask = nil
+        let stored = value == ArtelTask.bodyTemplate() ? nil : value
+        if model.state.settings.taskTemplate != stored {
+            model.state.settings.taskTemplate = stored
+        }
+    }
+
+    private func flushPendingSaves() {
+        if frameSaveTask != nil { commitFrame(frameDraft) }
+        if taskSaveTask != nil { commitTask(taskDraft) }
     }
 
     private var promptEditor: some View {
-        let frame = frameBinding.wrappedValue
-        let missing = ["task_body"].filter { !frame.contains("{{\($0)}}") }
+        let missing = ["task_body"].filter { !frameDraft.contains("{{\($0)}}") }
         return VStack(alignment: .leading, spacing: 8) {
             Text("The first message sent to the agent when a task launches.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -69,8 +142,11 @@ struct TemplateSettingsView: View {
             HStack {
                 Button("Preview…") { preview = true }
                 Spacer()
-                Button("Reset to Default") { model.state.settings.promptFrame = nil }
-                    .disabled(model.state.settings.promptFrame == nil)
+                Button("Reset to Default") {
+                    frameDraft = PromptTemplate.defaultFrame
+                    commitFrame(frameDraft)
+                }
+                .disabled(frameDraft == PromptTemplate.defaultFrame)
             }
         }
     }
@@ -81,14 +157,16 @@ struct TemplateSettingsView: View {
             MarkdownEditor(text: taskBinding).frame(minHeight: 320)
             HStack {
                 Spacer()
-                Button("Reset to Default") { model.state.settings.taskTemplate = nil }
-                    .disabled(model.state.settings.taskTemplate == nil)
+                Button("Reset to Default") {
+                    taskDraft = ArtelTask.bodyTemplate()
+                    commitTask(taskDraft)
+                }
+                .disabled(taskDraft == ArtelTask.bodyTemplate())
             }
         }
     }
 }
 
-/// The frame rendered for the selected task (or a sample one).
 struct PromptPreview: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss

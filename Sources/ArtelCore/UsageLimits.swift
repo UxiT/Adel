@@ -1,11 +1,9 @@
 import Foundation
 
-/// One subscription limit window (5-hour session, weekly…).
 public struct LimitWindow: Equatable, Identifiable, Sendable {
     public var id: String
     public var label: String
     public var shortLabel: String
-    /// 0…100
     public var usedPercent: Double
     public var resetsAt: Date?
 
@@ -18,6 +16,13 @@ public struct LimitWindow: Equatable, Identifiable, Sendable {
     }
 
     public var remainingPercent: Double { max(0, 100 - usedPercent) }
+
+    public func usedSegments(outOf count: Int) -> Int {
+        guard count > 0, usedPercent > 0 else { return 0 }
+        guard usedPercent < 100 else { return count }
+        let nearest = Int((usedPercent / 100 * Double(count)).rounded())
+        return max(1, min(count - 1, nearest))
+    }
 }
 
 public struct ClaudeCredentials: Equatable, Sendable {
@@ -26,8 +31,6 @@ public struct ClaudeCredentials: Equatable, Sendable {
     public var expiresAt: Date?
 }
 
-/// Claude subscription usage, the way the Claude Code CLI reads it (see docs/SPEC.md §4.7).
-/// The endpoints are not a public API; everything that may change lives here.
 public enum ClaudeUsage {
     public static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
     public static let profileURL = URL(string: "https://api.anthropic.com/api/oauth/profile")!
@@ -78,8 +81,6 @@ public enum ClaudeUsage {
         return ClaudeCredentials(accessToken: token, subscriptionType: o["subscriptionType"] as? String, expiresAt: expires)
     }
 
-    /// Reads the Claude Code CLI login — read-only, never refreshed or written by Artel.
-    /// macOS asks once for Keychain access; the file is the non-Keychain fallback.
     public static func readCredentials(environment: [String: String]) -> ClaudeCredentials? {
         if let r = try? Shell.run("/usr/bin/security", ["find-generic-password", "-s", keychainService, "-w"], timeout: 60),
            r.ok, let creds = parseCredentials(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) {
@@ -102,12 +103,11 @@ public enum ClaudeUsage {
         return r
     }
 
+    private static let isoFractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoStyle = Date.ISO8601FormatStyle()
+
     static func parseDate(_ s: String) -> Date? {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime]
-        return f.date(from: s)
+        (try? isoFractionalStyle.parse(s)) ?? (try? isoStyle.parse(s))
     }
 }
 
@@ -120,8 +120,6 @@ public struct KimiConfiguration: Equatable, Sendable {
     public var credentialKey: String
 }
 
-/// Kimi Code subscription usage, matching the CLI's `/usage` request.
-/// The endpoints are not a public API; everything that may change lives here.
 public enum KimiUsage {
     public static let defaultBaseURL = URL(string: "https://api.kimi.com/coding/v1")!
 
@@ -182,7 +180,6 @@ public enum KimiUsage {
         return KimiConfiguration(baseURL: baseURL, credentialKey: credentialKey)
     }
 
-    /// Reads the Kimi Code CLI login and configuration — read-only, never refreshed or written by Artel.
     public static func readCredentials(environment: [String: String]) -> (KimiCredentials, KimiConfiguration)? {
         let home = environment["KIMI_CODE_HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".kimi-code", isDirectory: true)
@@ -195,7 +192,6 @@ public enum KimiUsage {
            let credentials = parseCredentials(text) {
             return (credentials, configuration)
         }
-        // Older/hand-written global configurations may not persist the derived OAuth key.
         let scoped = (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?
             .filter { $0.hasPrefix("kimi-code-env-") && $0.hasSuffix(".json") } ?? []
         if scoped.count == 1,
@@ -232,9 +228,7 @@ public enum KimiUsage {
     }
 }
 
-/// "Less than N % left" alerts: one per window until it resets.
 public enum LimitAlerts {
-    /// Key identifying a window *period*, so the alert re-arms after the reset.
     public static func key(_ w: LimitWindow, agentID: String? = nil) -> String {
         "\(agentID.map { "\($0):" } ?? "")\(w.id)@\(w.resetsAt.map { Int($0.timeIntervalSince1970) } ?? 0)"
     }
@@ -244,7 +238,6 @@ public enum LimitAlerts {
     }
 }
 
-/// Retry delay after failures: 1, 2, 4… minutes, capped at 30, honouring Retry-After.
 public enum Backoff {
     public static func delay(failures: Int, retryAfter: TimeInterval? = nil) -> TimeInterval {
         let exp = min(30.0 * 60, 60.0 * pow(2, Double(max(0, failures - 1))))

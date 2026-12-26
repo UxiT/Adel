@@ -2,9 +2,6 @@ import AppKit
 import SwiftUI
 import WebKit
 
-/// Excalidraw's own editor for one `.excalidraw` file (Resources/DocsRenderer/excalidraw-editor.html, needs the
-/// Excalidraw download). The scene is loaded once per `documentID`; every change of the drawing comes back through
-/// `onChange` as the file's new JSON (the caller keeps it as a draft and saves explicitly).
 struct ExcalidrawEditorView: NSViewRepresentable {
     var json: String
     var documentID: String
@@ -48,7 +45,6 @@ struct ExcalidrawEditorView: NSViewRepresentable {
             if action.request.url?.scheme == ArtelResourceHandler.scheme && action.navigationType == .other {
                 decisionHandler(.allow)
             } else {
-                // Links inside drawings open in the browser, never in the editor's page.
                 if let url = action.request.url, ["http", "https", "mailto"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
                 decisionHandler(.cancel)
             }
@@ -99,17 +95,10 @@ struct ExcalidrawEditorView: NSViewRepresentable {
     }
 }
 
-/// Gives Excalidraw its own ⌘-shortcuts. The app menu would take Undo, Redo, Select All and friends before the page
-/// sees the keys, so while the drawing has the keyboard a local event monitor hands those presses to the page
-/// directly (Excalidraw listens on the document). Edit-menu commands chosen with the mouse land here as
-/// `undo:` / `redo:` / `selectAll:` and do the same. Copy, cut and paste stay with the menu: WebKit turns them into
-/// the clipboard events Excalidraw listens to.
 private final class EditorWebView: WKWebView, NSMenuItemValidation {
-    /// ⌘-keys Excalidraw handles itself (undo/redo, select all, duplicate, group, link, lock, layers, zoom…).
     static let pageShortcuts: Set<String> = ["z", "y", "a", "d", "g", "k", "l", "[", "]", "'", "/", "0", "-", "=", "+"]
     private var monitor: Any?
 
-    /// The drawing takes the keyboard (shortcuts, typing into text elements) as soon as it is on screen.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
@@ -145,7 +134,6 @@ private final class EditorWebView: WKWebView, NSMenuItemValidation {
         return (self as NSResponder).responds(to: item.action)
     }
 
-    /// A ⌘-key press as Excalidraw's keyboard handler expects it.
     private func shortcut(_ key: String, shift: Bool = false, option: Bool = false) {
         guard let first = key.unicodeScalars.first else { return }
         let code = CharacterSet.letters.contains(first) ? "Key" + key.uppercased() : ""
@@ -157,7 +145,6 @@ private final class EditorWebView: WKWebView, NSMenuItemValidation {
     }
 }
 
-/// WKUserContentController retains its handlers: a weak hop avoids a cycle with the coordinator.
 private final class EditorMessageHandler: NSObject, WKScriptMessageHandler {
     weak var target: (any WKScriptMessageHandler)?
     init(_ target: any WKScriptMessageHandler) { self.target = target }

@@ -32,9 +32,7 @@ import Testing
             try "x".write(to: root.appendingPathComponent(f), atomically: true, encoding: .utf8)
         }
         try "node_modules/\n".write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
-        // Without a repository: the fallback scan skips heavy folders.
         #expect(Set(ProjectFiles.list(root: root, git: nil)) == [".gitignore", "README.md", "src/main.swift"])
-        // In a repository: git decides what is ignored.
         _ = try Shell.run("/usr/bin/git", ["-C", root.path, "init", "-q"])
         #expect(Set(ProjectFiles.list(root: root, git: "/usr/bin/git")) == [".gitignore", "README.md", "src/main.swift"])
     }
@@ -49,5 +47,33 @@ import Testing
         try fm.createSymbolicLink(at: root.appendingPathComponent("notes/link.md"),
                                   withDestinationURL: root.appendingPathComponent("docs/real.md"))
         #expect(Set(ProjectFiles.scan(root: root)) == ["docs/real.md", "notes/link.md"])
+    }
+
+    @Test func listExcludesDeletedTrackedFilesAndSubmoduleGitlinks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("files-del-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let env = ProcessInfo.processInfo.environment.merging([
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
+        ]) { $1 }
+        _ = try Shell.run("/usr/bin/git", ["-C", root.path, "init", "-q"], environment: env)
+        try "a".write(to: root.appendingPathComponent("keep.txt"), atomically: true, encoding: .utf8)
+        try "b".write(to: root.appendingPathComponent("gone.txt"), atomically: true, encoding: .utf8)
+        _ = try Shell.run("/usr/bin/git", ["-C", root.path, "add", "-A"], environment: env)
+        _ = try Shell.run("/usr/bin/git", ["-C", root.path, "commit", "-qm", "init"], environment: env)
+        try fm.removeItem(at: root.appendingPathComponent("gone.txt"))
+        #expect(Set(ProjectFiles.list(root: root, git: "/usr/bin/git")) == ["keep.txt"])
+
+        let head = try Shell.run("/usr/bin/git", ["-C", root.path, "rev-parse", "HEAD"], environment: env)
+            .stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        try fm.createDirectory(at: root.appendingPathComponent("vendor"), withIntermediateDirectories: true)
+        try "[submodule \"vendor\"]\n\tpath = vendor\n\turl = https://example.com/v.git\n"
+            .write(to: root.appendingPathComponent(".gitmodules"), atomically: true, encoding: .utf8)
+        _ = try Shell.run("/usr/bin/git", ["-C", root.path, "update-index", "--add", "--cacheinfo", "160000,\(head),vendor"],
+                          environment: env)
+        let listed = Set(ProjectFiles.list(root: root, git: "/usr/bin/git"))
+        #expect(listed == ["keep.txt", ".gitmodules"])
+        #expect(!listed.contains("vendor"))
     }
 }

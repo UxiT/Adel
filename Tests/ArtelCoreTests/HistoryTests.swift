@@ -21,7 +21,6 @@ import Testing
         let loaded = TaskHistory.load(from: t.directory)
         #expect(loaded.count == 2)
         #expect(loaded[0].to == .inProgress && loaded[1].kind == .launch)
-        // Timeline adds the creation from task.md, first.
         let timeline = TaskHistory.timeline(for: t)
         #expect(timeline.map(\.kind) == [.created, .status, .launch])
     }
@@ -39,7 +38,6 @@ import Testing
         #expect(loaded.map(\.kind) == [.status, .artifact, .status])
         #expect(loaded[0].from == .inProgress && loaded[0].to == .inProgress)
         #expect(loaded[2].to == .done)
-        // "plan → plan-review" reads as "in progress → in progress": hidden from the timeline.
         #expect(TaskHistory.timeline(for: t).map(\.kind) == [.created, .artifact, .status])
     }
 }

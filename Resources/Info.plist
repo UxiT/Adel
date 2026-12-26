@@ -2,10 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Artel</string>
-    <key>CFBundleDisplayName</key><string>Artel</string>
+    <key>CFBundleName</key><string>Adel</string>
+    <key>CFBundleDisplayName</key><string>Adel</string>
     <key>CFBundleIdentifier</key><string>io.github.uxit.Artel</string>
-    <key>CFBundleExecutable</key><string>Artel</string>
+    <key>CFBundleExecutable</key><string>Adel</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.3.0</string>
@@ -18,9 +18,7 @@
     <key>NSSupportsAutomaticTermination</key><false/>
     <key>NSSupportsSuddenTermination</key><false/>
     <key>NSHumanReadableCopyright</key><string>© 2026 UxiT. GNU GPL v3.0.</string>
-    <!-- Sparkle: updates come from the latest GitHub release (scripts/release.sh publishes appcast.xml there). -->
-    <key>SUFeedURL</key><string>https://github.com/UxiT/artel/releases/latest/download/appcast.xml</string>
-    <!-- EdDSA public key from Sparkle's generate_keys; the updater stays off while it is empty. -->
+    <key>SUFeedURL</key><string>https://github.com/UxiT/Adel/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key><string>FSuY8jadVmUKJUbEnyBxRfOTAVlKqXpc1h4rx1SvZtY=</string>
     <key>SUEnableAutomaticChecks</key><true/>
     <key>SUScheduledCheckInterval</key><integer>86400</integer>

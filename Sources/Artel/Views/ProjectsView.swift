@@ -3,8 +3,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Projects section detail: the selected project's documentation site (docs/SPEC.md §4.9), its agent context
-/// files and, from the title bar, its file tree. The project list is the tool panel (`ProjectListSidebar`).
 struct ProjectsView: View {
     @Environment(AppModel.self) private var model
 
@@ -33,29 +31,37 @@ struct ProjectsView: View {
     }
 }
 
-/// A request for the "new page / new section" sheet.
 private struct NewDocsItem: Identifiable {
     let id = UUID()
     var category: Bool
     var parent: String
-    /// A new `.excalidraw` drawing instead of a page.
     var diagram = false
 }
 
-/// What a project's docs view knows after a reload (read off the main thread's way of thinking: small and cheap).
 private struct DocsSnapshot {
     var folder: String?
     var tree: [DocsNode] = []
-    /// CLAUDE.md, context files and specs it links to outside the docs folder.
+    var homePage: String?
     var context: [ProjectDoc] = []
-    /// Pages with their text, for search and link completion.
     var pages: [(path: String, title: String, text: String)] = []
+    var pagesByPath: [String: (title: String, text: String)] = [:]
+    var contextByPath: [String: ProjectDoc] = [:]
 
     var pageList: [(path: String, title: String)] { pages.map { ($0.path, $0.title) } }
     var categories: [DocsNode] { DocsSite.allCategories(tree) }
 
     func title(of path: String) -> String? {
-        pages.first { $0.path == path }?.title
+        pagesByPath[path]?.title
+    }
+
+    func text(of path: String) -> String? {
+        pagesByPath[path]?.text
+    }
+
+    func knownExists(_ path: String) -> Bool? {
+        if let doc = contextByPath[path] { return doc.exists }
+        if pagesByPath[path] != nil { return true }
+        return nil
     }
 
     func contains(_ path: String) -> Bool {
@@ -65,6 +71,11 @@ private struct DocsSnapshot {
 }
 
 private struct ProjectDocsView: View {
+    private struct DocsSearchKey: Equatable {
+        var query: String
+        var revision: Int
+    }
+
     @Environment(AppModel.self) private var model
     let project: Project
     @State private var docs = DocsSnapshot()
@@ -77,20 +88,22 @@ private struct ProjectDocsView: View {
     @State private var creatingDocs = false
     @State private var newRule = false
     @FocusState private var searchFocused: Bool
-    // File tree (title bar "Files").
+    @State private var debouncedSearch = ""
+    @State private var searchHits: [DocsSearch.Hit] = []
+    @State private var docsRevision = 0
+    @State private var lastReloadAt: Date?
     @State private var docIndex = DocIndex()
     @State private var listedPaths: [String] = []
     @State private var files: [FileNode] = []
     @State private var expandedFolders: Set<String> = []
     @State private var filesLoaded = false
     @State private var loadGeneration = 0
-    /// The file tree's own selection: mirrors `model.docsPath`, re-applied once the row exists
-    /// (List drops a selection whose row isn't in the outline yet, e.g. inside a collapsed folder).
+    @State private var docsLoadGeneration = 0
+    @State private var pageTextCache: [String: (mtime: Date?, text: String)] = [:]
     @State private var treeSelection: String?
 
-    /// The page shown: the selection, else the docs home page.
     private var currentPath: String? {
-        model.docsPath ?? docs.folder.flatMap { DocsSite.homePage(root: project.url, folder: $0, tree: docs.tree) }
+        model.docsPath ?? docs.homePage
     }
 
     var body: some View {
@@ -127,7 +140,28 @@ private struct ProjectDocsView: View {
             if model.showsProjectFiles { model.showsProjectFiles = false }
             DispatchQueue.main.async { searchFocused = true }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            reload(throttled: true)
+        }
+        .task(id: DocsSearchKey(query: model.docsSearch, revision: docsRevision)) {
+            let query = model.docsSearch
+            if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                debouncedSearch = ""
+                searchHits = []
+                return
+            }
+            if debouncedSearch != query {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled else { return }
+            }
+            let pages = docs.pages
+            let hits = await Task.detached(priority: .userInitiated) {
+                DocsSearch.search(query, pages: pages)
+            }.value
+            guard !Task.isCancelled else { return }
+            debouncedSearch = query
+            searchHits = hits
+        }
         .sheet(item: $newItem) { item in
             NewDocsItemSheet(project: project, docs: docs, item: item) { path, isCategory in
                 reloadDocs()
@@ -135,14 +169,15 @@ private struct ProjectDocsView: View {
                 expandedCategories.formUnion(ProjectFiles.ancestors(of: path))
                 model.docsPath = path
                 model.docsReturnPath = nil
-                // A new page opens in the editor (a drawing too, when the Excalidraw editor is installed).
                 if !DocsSite.isDiagram(path) || ExcalidrawAddon.shared.isInstalled {
                     model.beginEditing(.projectFile(project.id, path), saved: (try? String(contentsOf: project.url.appendingPathComponent(path), encoding: .utf8)) ?? "")
                 }
             }
         }
         .sheet(item: $renaming) { node in
-            RenameDocsSheet(project: project, node: node) { newPath in move(node.path, to: newPath) }
+            RenameDocsSheet(project: project, node: node) { newPath, newLabel in
+                move(node.path, to: newPath, categoryLabel: newLabel)
+            }
         }
         .sheet(isPresented: $creatingDocs) {
             CreateDocsSheet(project: project) { reloadDocs() }
@@ -170,8 +205,6 @@ private struct ProjectDocsView: View {
                                              : "The file will be moved to the Trash. Links to it from other pages will stop working.")
         }
     }
-
-    // MARK: - Documentation sidebar
 
     private var docsSidebar: some View {
         @Bindable var model = model
@@ -222,6 +255,7 @@ private struct ProjectDocsView: View {
                 if expandedCategories.contains(path) { expandedCategories.remove(path) } else { expandedCategories.insert(path) }
                 return
             }
+            pendingAnchor = nil
             model.docsPath = value
         })
     }
@@ -276,7 +310,6 @@ private struct ProjectDocsView: View {
             }
         }
         .listStyle(.sidebar)
-        // One menu for the whole list: a row's own menu, or the documentation menu on empty space.
         .contextMenu(forSelectionType: String.self) { items in
             if let tag = items.first {
                 itemMenu(tag)
@@ -286,7 +319,6 @@ private struct ProjectDocsView: View {
         }
     }
 
-    /// The documentation as a whole: new items at the root, the folder.
     @ViewBuilder
     private var rootMenu: some View {
         if let folder = docs.folder {
@@ -306,7 +338,6 @@ private struct ProjectDocsView: View {
         }
     }
 
-    /// The menu of a row, by its tag: an agent context file, a page or drawing, or a section.
     @ViewBuilder
     private func itemMenu(_ tag: String) -> some View {
         if let doc = docs.context.first(where: { $0.path == tag }) {
@@ -318,7 +349,6 @@ private struct ProjectDocsView: View {
         }
     }
 
-    /// A tree node by its row tag: a page's path, a section's index page, or `category:<path>`.
     private func node(forTag tag: String) -> DocsNode? {
         func find(_ nodes: [DocsNode]) -> DocsNode? {
             for n in nodes {
@@ -350,8 +380,8 @@ private struct ProjectDocsView: View {
     }
 
     private var searchResults: some View {
-        let hits = DocsSearch.search(model.docsSearch, pages: docs.pages)
-        return List(selection: Binding(get: { currentPath }, set: { if let p = $0 { model.docsPath = p } })) {
+        let hits = searchHits
+        return List(selection: Binding(get: { currentPath }, set: { if let p = $0 { pendingAnchor = nil; model.docsPath = p } })) {
             Section("Results: \(hits.count)") {
                 ForEach(hits) { hit in
                     VStack(alignment: .leading, spacing: 2) {
@@ -368,7 +398,7 @@ private struct ProjectDocsView: View {
                     .padding(.vertical, 2)
                     .tag(hit.path)
                 }
-                if hits.isEmpty {
+                if hits.isEmpty && debouncedSearch == model.docsSearch {
                     Text("No results").font(.caption).foregroundStyle(.tertiary).selectionDisabled()
                 }
             }
@@ -394,24 +424,22 @@ private struct ProjectDocsView: View {
         }
     }
 
-    // MARK: - Detail
-
     @ViewBuilder
     private var detail: some View {
         if let path = currentPath {
-            let url = ProjectDocs.url(path, root: project.url) ?? project.url.appendingPathComponent(path)
             if DocsSite.isDiagram(path) {
-                DiagramPageView(project: project, path: path, title: docs.title(of: path)).id(project.id.uuidString + path)
-            } else if DocsSite.isPage(path) || docs.context.contains(where: { $0.path == path }) {
-                let isContext = docs.context.contains { $0.path == path }
+                DiagramPageView(project: project, path: path, title: docs.title(of: path))
+            } else if DocsSite.isPage(path) || docs.contextByPath[path] != nil {
+                let isContext = docs.contextByPath[path] != nil
+                let highlight = debouncedSearch.trimmingCharacters(in: .whitespaces).isEmpty ? nil : debouncedSearch
                 DocPageView(project: project, path: path,
                             role: isContext ? .context : docs.contains(path) ? .page : .file,
-                            exists: FileManager.default.fileExists(atPath: url.path),
+                            knownExists: docs.knownExists(path),
+                            cachedText: docs.text(of: path),
                             completion: LinkCompletionSource(page: path, pages: docs.pageList),
-                            highlight: model.docsSearch.trimmingCharacters(in: .whitespaces).isEmpty ? nil : model.docsSearch,
+                            highlight: highlight,
                             anchor: pendingAnchor,
                             openLink: { open($0, from: path) })
-                    .id(project.id.uuidString + path)
             } else {
                 FilePreviewPane(project: project, path: path)
             }
@@ -422,45 +450,73 @@ private struct ProjectDocsView: View {
         }
     }
 
-    // MARK: - Loading
-
-    private func reload() {
+    private func reload(throttled: Bool = false) {
+        if throttled, let lastReloadAt, Date().timeIntervalSince(lastReloadAt) < 2 {
+            return
+        }
+        lastReloadAt = Date()
         reloadDocs()
         if model.showsProjectFiles { reloadFiles() }
     }
 
-    /// Re-reads the documentation tree, the context files and page texts.
     private func reloadDocs() {
+        lastReloadAt = Date()
         let current = model.project(project.id) ?? project
-        let folder = model.docsFolder(for: current)
-        var snapshot = DocsSnapshot(folder: folder)
-        if let folder {
-            snapshot.tree = DocsSite.tree(root: project.url, folder: folder)
-            snapshot.pages = DocsSite.allPages(snapshot.tree).filter { $0.kind == .page }.map { node in
-                (node.path, node.title, (try? String(contentsOf: project.url.appendingPathComponent(node.path), encoding: .utf8)) ?? "")
+        let chosenFolder = current.docsFolder
+        let root = project.url
+        let existingCache = pageTextCache
+        docsLoadGeneration += 1
+        let generation = docsLoadGeneration
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> (DocsSnapshot, [ProjectDoc], [String: (mtime: Date?, text: String)]) in
+                let folder = chosenFolder ?? DocsSite.detect(root: root)
+                var snapshot = DocsSnapshot(folder: folder)
+                var cache = existingCache
+                if let folder {
+                    snapshot.tree = DocsSite.tree(root: root, folder: folder, textCache: &cache)
+                    snapshot.homePage = DocsSite.homePage(root: root, folder: folder, tree: snapshot.tree)
+                    let pages = DocsSite.allPages(snapshot.tree).filter { $0.kind == .page }.map { node in
+                        (path: node.path, title: node.title, text: cache[node.path]?.text ?? "")
+                    }
+                    snapshot.pages = pages
+                    snapshot.pagesByPath = Dictionary(pages.map { ($0.path, ($0.title, $0.text)) }, uniquingKeysWith: { first, _ in first })
+                } else {
+                    cache = [:]
+                }
+                let allContext = ProjectDocs.discover(root: root)
+                snapshot.context = allContext.filter { $0.kind != .spec || !snapshot.contains($0.path) }
+                snapshot.contextByPath = Dictionary(snapshot.context.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+                return (snapshot, allContext, cache)
+            }.value
+            guard generation == docsLoadGeneration else { return }
+            let snapshot = result.0
+            docs = snapshot
+            docIndex = DocIndex(result.1)
+            pageTextCache = result.2
+            docsRevision += 1
+            if !categoriesLoaded {
+                categoriesLoaded = true
+                expandedCategories = Set(snapshot.categories.map(\.path))
             }
+            if let path = model.docsPath { expandedCategories.formUnion(ProjectFiles.ancestors(of: path)) }
         }
-        snapshot.context = ProjectDocs.discover(root: project.url).filter { $0.kind != .spec || !snapshot.contains($0.path) }
-        docs = snapshot
-        docIndex = DocIndex(ProjectDocs.discover(root: project.url))
-        if !categoriesLoaded {
-            categoriesLoaded = true
-            expandedCategories = Set(snapshot.categories.map(\.path))
-        }
-        if let path = model.docsPath { expandedCategories.formUnion(ProjectFiles.ancestors(of: path)) }
     }
 
-    /// Re-reads the project's file list (git runs off the main thread; a stale result is dropped).
     private func reloadFiles() {
         let root = project.url
         let git = model.git?.executable
+        let extraPaths = Array(docIndex.byPath.keys)
         loadGeneration += 1
         let generation = loadGeneration
         Task {
-            let paths = await Task.detached { ProjectFiles.list(root: root, git: git) }.value
+            let result = await Task.detached(priority: .userInitiated) { () -> ([String], [FileNode]) in
+                let paths = ProjectFiles.list(root: root, git: git)
+                let tree = ProjectFiles.tree(paths + extraPaths)
+                return (paths, tree)
+            }.value
             guard generation == loadGeneration else { return }
-            listedPaths = paths
-            files = ProjectFiles.tree(paths + Array(docIndex.byPath.keys))
+            listedPaths = result.0
+            files = result.1
             if !filesLoaded {
                 filesLoaded = true
                 if let path = currentPath { expandedFolders.formUnion(ProjectFiles.ancestors(of: path)) }
@@ -469,9 +525,6 @@ private struct ProjectDocsView: View {
         }
     }
 
-    // MARK: - Moving, deleting
-
-    /// Folders a node can move into: the docs root and every section that isn't the node itself or inside it.
     private func moveTargets(for node: DocsNode) -> [(path: String, title: String)] {
         guard let folder = docs.folder else { return [] }
         let current = DocsLinks.directory(of: node.path)
@@ -486,34 +539,95 @@ private struct ProjectDocsView: View {
 
     @discardableResult
     private func moveInto(_ paths: [String], folder: String) -> Bool {
-        var moved = false
-        for path in paths where path != folder && !folder.hasPrefix(path + "/") && DocsLinks.directory(of: path) != folder {
+        let moves: [(from: String, to: String)] = paths.compactMap { path in
+            guard path != folder, !folder.hasPrefix(path + "/"), DocsLinks.directory(of: path) != folder else { return nil }
             let name = (path as NSString).lastPathComponent
-            moved = move(path, to: folder.isEmpty ? name : folder + "/" + name) || moved
+            let dest = folder.isEmpty ? name : folder + "/" + name
+            return path == dest ? nil : (path, dest)
         }
-        return moved
-    }
-
-    /// Moves or renames a page or section and fixes the links to it (and its own) across the docs and CLAUDE.md.
-    @discardableResult
-    private func move(_ from: String, to: String) -> Bool {
-        guard from != to else { return false }
-        if !model.dirtyDocuments(projectID: project.id, under: from).isEmpty {
+        guard !moves.isEmpty else { return false }
+        for item in moves where !model.dirtyDocuments(projectID: project.id, under: item.from).isEmpty {
             model.errorMessage = "Save your changes to the pages you are moving first."
             return false
         }
-        let files = docs.pages.map(\.path) + docs.context.filter(\.exists).map(\.path)
-        do {
-            try DocsLinks.move(from, to: to, root: project.url, files: Array(Set(files)),
-                               importFiles: Set(docs.context.map(\.path)))
-        } catch {
-            model.errorMessage = "Couldn't move \(from): \(error.localizedDescription)"
+        let root = project.url
+        let initialFiles = Array(Set(docs.pages.map(\.path) + docs.context.filter(\.exists).map(\.path)))
+        let initialImports = Set(docs.context.map(\.path))
+        let projectID = project.id
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) { () -> ([(from: String, to: String)], (String, Error)?) in
+                var files = initialFiles
+                var imports = initialImports
+                var completed: [(from: String, to: String)] = []
+                for item in moves {
+                    do {
+                        try DocsLinks.move(item.from, to: item.to, root: root, files: files, importFiles: imports)
+                        completed.append(item)
+                        files = files.map { DocsLinks.moved($0, from: item.from, to: item.to) ?? $0 }
+                        imports = Set(imports.map { DocsLinks.moved($0, from: item.from, to: item.to) ?? $0 })
+                    } catch {
+                        return (completed, (item.from, error))
+                    }
+                }
+                return (completed, nil)
+            }.value
+            for item in outcome.0 {
+                model.moveDrafts(projectID: projectID, from: item.from, to: item.to)
+                if expandedCategories.contains(item.from) { expandedCategories.insert(item.to) }
+            }
+            if let (failedPath, error) = outcome.1 {
+                model.errorMessage = "Couldn't move \(failedPath): \(error.localizedDescription)"
+            }
+            if !outcome.0.isEmpty {
+                model.docsVersion += 1
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    private func move(_ from: String, to: String, categoryLabel: String? = nil) -> Bool {
+        guard from != to || categoryLabel != nil else { return false }
+        if from != to, !model.dirtyDocuments(projectID: project.id, under: from).isEmpty {
+            model.errorMessage = "Save your changes to the pages you are moving first."
             return false
         }
-        model.moveDrafts(projectID: project.id, from: from, to: to)
-        if expandedCategories.contains(from) { expandedCategories.insert(to) }
-        reloadDocs()
+        let root = project.url
+        let files = Array(Set(docs.pages.map(\.path) + docs.context.filter(\.exists).map(\.path)))
+        let importFiles = Set(docs.context.map(\.path))
+        let projectID = project.id
+        Task {
+            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    if from != to {
+                        try DocsLinks.move(from, to: to, root: root, files: files, importFiles: importFiles)
+                    }
+                    if let categoryLabel {
+                        Self.writeCategoryLabel(categoryLabel, folder: to, root: root)
+                    }
+                }
+            }.value
+            switch result {
+            case .success:
+                if from != to {
+                    model.moveDrafts(projectID: projectID, from: from, to: to)
+                    if expandedCategories.contains(from) { expandedCategories.insert(to) }
+                }
+                model.docsVersion += 1
+            case .failure(let error):
+                model.errorMessage = "Couldn't move \(from): \(error.localizedDescription)"
+            }
+        }
         return true
+    }
+
+    nonisolated private static func writeCategoryLabel(_ label: String, folder: String, root: URL) {
+        let url = root.appendingPathComponent(folder).appendingPathComponent("_category_.json")
+        var obj = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        obj["label"] = label
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: url)
+        }
     }
 
     private func delete(_ node: DocsNode) {
@@ -527,9 +641,6 @@ private struct ProjectDocsView: View {
         reloadDocs()
     }
 
-    // MARK: - Links
-
-    /// A link clicked in a page: another page opens here, a URL in its app, a project file in the code editor.
     private func open(_ link: String, from page: String) {
         if let url = URL(string: link), let scheme = url.scheme, !["artel-doc", ArtelResourceHandler.scheme].contains(scheme) {
             NSWorkspace.shared.open(url)
@@ -549,7 +660,6 @@ private struct ProjectDocsView: View {
         }
         guard let target else { return }
         let fm = FileManager.default
-        // Docusaurus links may drop the extension: `./setup` → setup.md, `./guide` → guide/index.md.
         let candidates = [target] + ["md", "mdx"].map { target + "." + $0 } + ["index.md", "README.md"].map { target + "/" + $0 }
         guard let found = candidates.first(where: { p in
             var dir: ObjCBool = false
@@ -560,7 +670,6 @@ private struct ProjectDocsView: View {
         }
         if DocsSite.isPage(found) || DocsSite.isDiagram(found) || docs.context.contains(where: { $0.path == found }) {
             pendingAnchor = anchor
-            // A drawing opened from a page comes back to it on "Done".
             model.docsReturnPath = DocsSite.isDiagram(found) && !DocsSite.isDiagram(page) ? page : nil
             model.docsPath = found
         } else if let url = ProjectDocs.url(found, root: project.url) {
@@ -591,7 +700,6 @@ private struct ProjectDocsView: View {
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
-    /// Points the project at an existing folder as its documentation (kept in Artel's own state only).
     private func pickDocsFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -609,8 +717,6 @@ private struct ProjectDocsView: View {
         model.docsPath = nil
         reloadDocs()
     }
-
-    // MARK: - File tree
 
     private var filesHeader: some View {
         HStack(spacing: 6) {
@@ -634,6 +740,7 @@ private struct ProjectDocsView: View {
                      selection: Binding(get: { treeSelection }, set: { p in
                          guard let p else { return }
                          treeSelection = p
+                         pendingAnchor = nil
                          model.docsPath = p
                      }),
                      expanded: $expandedFolders,
@@ -652,7 +759,6 @@ private struct ProjectDocsView: View {
         }
     }
 
-    /// Expands the folders down to `path` so the selection is visible in the file tree.
     private func reveal(_ path: String?) {
         guard let path else { treeSelection = nil; return }
         let closed = ProjectFiles.ancestors(of: path).filter { !expandedFolders.contains($0) }
@@ -660,7 +766,6 @@ private struct ProjectDocsView: View {
         if closed.isEmpty { treeSelection = path } else { reselectLater() }
     }
 
-    /// Selects the current path in the tree after the outline has added the rows just expanded or loaded.
     private func reselectLater() {
         treeSelection = nil
         Task { @MainActor in
@@ -670,9 +775,6 @@ private struct ProjectDocsView: View {
     }
 }
 
-// MARK: - Tree
-
-/// What the rows of the documentation tree can ask for.
 private struct DocsTreeActions {
     var newPage: (String) -> Void
     var newDiagram: (String) -> Void
@@ -687,8 +789,6 @@ private struct DocsTreeActions {
     var askAgent: (String) -> Void
 }
 
-/// Sections are disclosure groups (their index page opens on click), pages are rows. Rows drag onto sections and
-/// onto the "Documentation" header to move.
 private struct DocsTreeRows: View {
     @Environment(AppModel.self) private var model
     let nodes: [DocsNode]
@@ -730,7 +830,6 @@ private struct DocsTreeRows: View {
     }
 }
 
-/// The context menu of a page, drawing or section in the documentation tree.
 private struct DocsNodeMenu: View {
     let node: DocsNode
     let actions: DocsTreeActions
@@ -787,9 +886,6 @@ private struct ContextDocRow: View {
     }
 }
 
-// MARK: - Page
-
-/// One markdown document: the rendered page, the source editor on "Edit". Changes are saved explicitly.
 private struct DocPageView: View {
     enum Role { case page, context, file }
 
@@ -797,7 +893,8 @@ private struct DocPageView: View {
     let project: Project
     let path: String
     let role: Role
-    let exists: Bool
+    let knownExists: Bool?
+    let cachedText: String?
     let completion: LinkCompletionSource
     let highlight: String?
     let anchor: String?
@@ -805,10 +902,14 @@ private struct DocPageView: View {
 
     @State private var disk = ""
     @State private var loaded = false
+    @State private var fileExists = true
+    @State private var loadedKey: String?
+    @State private var activeKey = ""
     @State private var modified: Date?
     @State private var watcher: FileWatcher?
     @State private var insertion: String?
     @State private var editorSelection = NSRange(location: 0, length: 0)
+    @State private var loadGeneration = 0
 
     private var key: DocumentKey { .projectFile(project.id, path) }
     private var url: URL? { ProjectDocs.url(path, root: project.url) }
@@ -817,10 +918,13 @@ private struct DocPageView: View {
 
     var body: some View {
         let editing = model.isEditing(key)
-        let text = model.draftText(key) ?? disk
+        let currentDisk = loadedKey == key.raw ? disk : (cachedText ?? "")
+        let text = model.draftText(key) ?? currentDisk
+        let currentExists = loadedKey == key.raw ? fileExists : (knownExists ?? true)
+        let currentLoaded = loadedKey == key.raw ? loaded : false
         let invalid = isClaudeMD && editing && !ProjectValidator.hasDescription(text)
         VStack(spacing: 0) {
-            header(editing: editing, invalid: invalid, text: text)
+            header(editing: editing, invalid: invalid, text: text, currentDisk: currentDisk)
             if invalid {
                 Label("CLAUDE.md needs a filled-in “## Description” section — the file can't be saved without it.",
                       systemImage: "exclamationmark.triangle")
@@ -832,7 +936,7 @@ private struct DocPageView: View {
                 AgentSessionBar(session: session)
             }
             Divider()
-            if !exists && !loaded && !editing {
+            if !currentExists && !currentLoaded && !editing {
                 VStack(spacing: 10) {
                     Text("\(path) doesn't exist").foregroundStyle(.secondary)
                     Button("Create") { create() }
@@ -840,7 +944,7 @@ private struct DocPageView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 MarkdownPane(
-                    text: Binding(get: { model.draftText(key) ?? disk }, set: { model.updateDraft(key, text: $0) }),
+                    text: Binding(get: { model.draftText(key) ?? currentDisk }, set: { model.updateDraft(key, text: $0) }),
                     editing: editing,
                     source: MarkdownPreviewSource(
                         root: project.url, baseDir: dir, documentID: project.id.uuidString + path,
@@ -854,19 +958,26 @@ private struct DocPageView: View {
                     referencesForDrop: { references($0) },
                     pasteImage: role == .context ? nil : { saveImage($0, name: nil) },
                     completion: role == .context ? nil : completion,
-                    onExit: { model.finishEditing(key) },
+                    onExit: finishEditing,
                     onSelection: { editorSelection = $0 })
             }
         }
-        .onAppear {
+        .task(id: "\(project.id.uuidString)|\(path)") {
+            activeKey = key.raw
+            insertion = nil
+            editorSelection = NSRange(location: 0, length: 0)
             load()
-            // Edits made elsewhere (the agent, another editor) show up live while there are no local changes.
-            if let url { watcher = FileWatcher(url: url) { reloadIfChangedOutside() } }
+            armWatcher()
         }
-        .onDisappear { watcher = nil }
+        .onChange(of: model.docsVersion) { _, _ in load() }
+        .onDisappear {
+            watcher = nil
+            loadGeneration += 1
+            activeKey = ""
+        }
     }
 
-    private func header(editing: Bool, invalid: Bool, text: String) -> some View {
+    private func header(editing: Bool, invalid: Bool, text: String, currentDisk: String) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
@@ -904,9 +1015,9 @@ private struct DocPageView: View {
                 .help("Ask the agent to extend or rewrite the page. For a fragment, select text and open the context menu")
             }
             MarkdownEditButton(editing: editing, dirty: model.isDirty(key), canSave: !invalid,
-                               edit: { model.beginEditing(key, saved: disk) },
-                               done: { model.finishEditing(key) },
-                               save: { model.saveDraft(key) },
+                               edit: { model.beginEditing(key, saved: currentDisk) },
+                               done: finishEditing,
+                               save: saveEditing,
                                discard: { model.discardDraft(key) })
             Menu {
                 if let url {
@@ -923,6 +1034,35 @@ private struct DocPageView: View {
         .padding(.vertical, 8)
     }
 
+    private func saveEditing() {
+        let wasMissing = loadedKey == key.raw ? !fileExists : (knownExists == false)
+        let draftText = model.draftText(key)
+        guard model.saveDraft(key) else { return }
+        if let draftText {
+            disk = draftText
+            fileExists = true
+            loaded = true
+            loadedKey = key.raw
+        }
+        if wasMissing { armWatcher() }
+        load()
+    }
+
+    private func finishEditing() {
+        let wasMissing = loadedKey == key.raw ? !fileExists : (knownExists == false)
+        let draftText = model.draftText(key)
+        model.finishEditing(key)
+        guard !model.isEditing(key) else { return }
+        if let draftText {
+            disk = draftText
+            fileExists = true
+            loaded = true
+            loadedKey = key.raw
+        }
+        if wasMissing { armWatcher() }
+        load()
+    }
+
     private func title(_ text: String) -> String {
         DocsSite.pageTitle(front: FrontMatter.parse(text), fileName: (path as NSString).lastPathComponent)
     }
@@ -932,21 +1072,61 @@ private struct DocPageView: View {
         model.docsAgentRequest = DocsAgentRequest(projectID: project.id, page: path, fragment: fragment)
     }
 
-    private func reloadIfChangedOutside() {
-        guard let url, let m = mtime(url), m != modified else { return }
-        load()
+    private func armWatcher() {
+        watcher = nil
+        guard let url else { return }
+        let expectedKey = key.raw
+        watcher = FileWatcher(url: url) {
+            guard activeKey == expectedKey else { return }
+            load(onlyIfModified: true)
+        }
     }
 
-    private func mtime(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-    }
-
-    private func load() {
-        guard let url, let content = try? String(contentsOf: url, encoding: .utf8) else { return }
-        disk = content
-        modified = mtime(url)
-        loaded = true
-        model.reloadDraft(key, saved: content)
+    private func load(onlyIfModified: Bool = false) {
+        let expectedKey = key
+        guard let url else {
+            fileExists = false
+            loaded = false
+            loadedKey = expectedKey.raw
+            disk = ""
+            modified = nil
+            return
+        }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let previousModified = onlyIfModified && loadedKey == expectedKey.raw ? modified : nil
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> (exists: Bool, unchanged: Bool, content: String?, mtime: Date?) in
+                let fm = FileManager.default
+                guard fm.fileExists(atPath: url.path) else {
+                    return (false, false, nil, nil)
+                }
+                let m = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+                if let previousModified, m == previousModified {
+                    return (true, true, nil, m)
+                }
+                let content = try? String(contentsOf: url, encoding: .utf8)
+                return (true, false, content, m)
+            }.value
+            guard generation == loadGeneration, activeKey == expectedKey.raw else { return }
+            let wasMissing = loadedKey == expectedKey.raw && !fileExists
+            fileExists = result.exists
+            if !result.exists {
+                disk = ""
+                modified = nil
+                loaded = false
+                loadedKey = expectedKey.raw
+                return
+            }
+            if wasMissing { armWatcher() }
+            if result.unchanged { return }
+            guard let content = result.content else { return }
+            disk = content
+            modified = result.mtime
+            loaded = true
+            loadedKey = expectedKey.raw
+            model.reloadDraft(expectedKey, saved: content)
+        }
     }
 
     private func create() {
@@ -955,9 +1135,6 @@ private struct DocPageView: View {
         model.beginEditing(key, saved: "", text: template)
     }
 
-    // MARK: Files into the page
-
-    /// Dropped files: project files become relative links (`@path` in context files), others are copied to assets/.
     private func references(_ urls: [URL]) -> [String] {
         let root = project.url.resolvingSymlinksInPath().path + "/"
         return urls.compactMap { url in
@@ -986,7 +1163,6 @@ private struct DocPageView: View {
         project.url.appendingPathComponent(dir.isEmpty ? "assets" : dir + "/assets", isDirectory: true)
     }
 
-    /// Copies a file into `assets/` next to the page; returns the link target.
     private func copyToAssets(_ source: URL) -> String? {
         let fm = FileManager.default
         do {
@@ -1000,7 +1176,6 @@ private struct DocPageView: View {
         }
     }
 
-    /// A pasted image saved as assets/image-<time>.png; returns the markdown to insert.
     private func saveImage(_ data: Data, name: String?) -> String? {
         do {
             try FileManager.default.createDirectory(at: assetsDir, withIntermediateDirectories: true)
@@ -1028,8 +1203,6 @@ private struct DocPageView: View {
         }
     }
 
-    /// "Draw": a new drawing in assets/ next to the page, embedded at the cursor; the drawing opens in the editor
-    /// and "Done" there comes back here.
     private func draw(_ text: String) {
         let pageName = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         let folder = dir.isEmpty ? "assets" : dir + "/assets"
@@ -1054,7 +1227,6 @@ private struct DocPageView: View {
     private func insertImage() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        // Images and Excalidraw drawings (embedded the same way).
         panel.allowedContentTypes = [.image] + [UTType(filenameExtension: DocsSite.diagramExtension)].compactMap { $0 }
         panel.prompt = "Insert"
         guard panel.runModal() == .OK else { return }
@@ -1062,7 +1234,6 @@ private struct DocPageView: View {
     }
 }
 
-/// "The agent is working on this page" under the page header, while its session lives.
 private struct AgentSessionBar: View {
     @Environment(AppModel.self) private var model
     let session: SessionRecord
@@ -1083,8 +1254,6 @@ private struct AgentSessionBar: View {
     }
 }
 
-/// An `.excalidraw` drawing: rendered, and edited in Excalidraw's own editor when the Excalidraw download is
-/// installed. Saving is explicit, like pages; "Done" returns to the page the drawing was opened from.
 private struct DiagramPageView: View {
     @Environment(AppModel.self) private var model
     let project: Project
@@ -1092,8 +1261,11 @@ private struct DiagramPageView: View {
     let title: String?
     @State private var version = 0
     @State private var disk = ""
+    @State private var loadedKey: String?
+    @State private var activeKey = ""
     @State private var watcher: FileWatcher?
     @State private var addon = ExcalidrawAddon.shared
+    @State private var loadGeneration = 0
 
     private var key: DocumentKey { .projectFile(project.id, path) }
     private var url: URL? { ProjectDocs.url(path, root: project.url) }
@@ -1102,6 +1274,7 @@ private struct DiagramPageView: View {
         let name = (path as NSString).lastPathComponent
         let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
         let editing = model.isEditing(key) && addon.isInstalled
+        let currentDisk = loadedKey == key.raw ? disk : ""
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 if let back = model.docsReturnPath {
@@ -1118,7 +1291,7 @@ private struct DiagramPageView: View {
                 Spacer()
                 if addon.isInstalled {
                     MarkdownEditButton(editing: editing, dirty: model.isDirty(key), doneShortcut: true,
-                                       edit: { model.beginEditing(key, saved: disk) },
+                                       edit: { model.beginEditing(key, saved: currentDisk) },
                                        done: finish,
                                        save: { model.saveDraft(key) },
                                        discard: { model.discardDraft(key) })
@@ -1140,7 +1313,7 @@ private struct DiagramPageView: View {
             .padding(.vertical, 8)
             Divider()
             if editing {
-                ExcalidrawEditorView(json: model.draftText(key) ?? disk, documentID: project.id.uuidString + path,
+                ExcalidrawEditorView(json: model.draftText(key) ?? currentDisk, documentID: project.id.uuidString + path,
                                      onChange: { model.updateDraft(key, text: $0) })
             } else {
                 MarkdownWebView(options: MarkdownRenderOptions(markdown: "![\(name)](\(enc)?v=\(version))",
@@ -1148,17 +1321,50 @@ private struct DiagramPageView: View {
                                 root: project.url, documentID: project.id.uuidString + path, onLink: { _ in })
             }
         }
-        .onAppear {
+        .task(id: "\(project.id.uuidString)|\(path)") {
+            activeKey = key.raw
+            version = 0
             load()
-            if let url { watcher = FileWatcher(url: url) { load(); version += 1 } }
+            armWatcher()
         }
-        .onDisappear { watcher = nil }
+        .onChange(of: model.docsVersion) { _, _ in load() }
+        .onDisappear {
+            watcher = nil
+            loadGeneration += 1
+            activeKey = ""
+        }
     }
 
-    private func load() {
-        guard let url, let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        disk = text
-        model.reloadDraft(key, saved: text)
+    private func armWatcher() {
+        watcher = nil
+        guard let url else { return }
+        let expectedKey = key.raw
+        watcher = FileWatcher(url: url) {
+            guard activeKey == expectedKey else { return }
+            load(bumpVersion: true)
+        }
+    }
+
+    private func load(bumpVersion: Bool = false) {
+        let expectedKey = key
+        guard let url else {
+            disk = ""
+            loadedKey = expectedKey.raw
+            return
+        }
+        loadGeneration += 1
+        let generation = loadGeneration
+        Task {
+            let text = await Task.detached(priority: .userInitiated) {
+                try? String(contentsOf: url, encoding: .utf8)
+            }.value
+            guard generation == loadGeneration, activeKey == expectedKey.raw else { return }
+            guard let text else { return }
+            disk = text
+            loadedKey = expectedKey.raw
+            model.reloadDraft(expectedKey, saved: text)
+            if bumpVersion { version += 1 }
+        }
     }
 
     private func finish() {
@@ -1173,7 +1379,6 @@ private struct DiagramPageView: View {
     }
 }
 
-/// The project has no documentation folder yet.
 private struct NoDocsView: View {
     let project: Project
     let create: () -> Void
@@ -1191,9 +1396,6 @@ private struct NoDocsView: View {
     }
 }
 
-// MARK: - Sheets
-
-/// Creates the documentation folder: `docs/` unless the operator picks another one inside the project.
 private struct CreateDocsSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -1247,7 +1449,6 @@ private struct CreateDocsSheet: View {
     }
 }
 
-/// New page or section: a title, the folder, and the file name derived from the title (editable).
 private struct NewDocsItemSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -1255,13 +1456,24 @@ private struct NewDocsItemSheet: View {
     let docs: DocsSnapshot
     let item: NewDocsItem
     let created: (String, Bool) -> Void
+    private let existingPaths: Set<String>
     @State private var title = ""
     @State private var fileName = ""
     @State private var fileNameEdited = false
     @State private var parent = ""
 
+    init(project: Project, docs: DocsSnapshot, item: NewDocsItem, created: @escaping (String, Bool) -> Void) {
+        self.project = project
+        self.docs = docs
+        self.item = item
+        self.created = created
+        var paths = Set(DocsSite.allPages(docs.tree).map(\.path))
+        paths.formUnion(docs.categories.map(\.path))
+        self.existingPaths = paths
+    }
+
     var body: some View {
-        let path = targetPath
+        let path = previewPath
         VStack(alignment: .leading, spacing: 12) {
             Text(item.category ? "New Section" : item.diagram ? "New Excalidraw" : "New Page").font(.title3.bold())
             Form {
@@ -1291,7 +1503,35 @@ private struct NewDocsItemSheet: View {
         .onAppear { parent = item.parent }
     }
 
-    private var targetPath: String? {
+    private var previewPath: String? {
+        let t = title.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return nil }
+        let name = fileName.trimmingCharacters(in: .whitespaces)
+        let base: String
+        let ext: String?
+        if item.category {
+            base = DocsSite.slug(name.isEmpty ? t : name)
+            ext = nil
+        } else if item.diagram {
+            base = DocsSite.slug(name.isEmpty ? t : name)
+            ext = DocsSite.diagramExtension
+        } else {
+            let file = name.isEmpty ? nil : name
+            var candidate = file.map { ($0 as NSString).deletingPathExtension }.flatMap { $0.isEmpty ? nil : $0 } ?? DocsSite.slug(t)
+            if candidate.contains("/") || candidate.hasPrefix(".") { candidate = DocsSite.slug(candidate) }
+            base = candidate
+            ext = file.map { ($0 as NSString).pathExtension.lowercased() }.flatMap { DocsSite.pageExtensions.contains($0) ? $0 : nil } ?? "md"
+        }
+        var n = 1
+        while true {
+            let fullName = (n == 1 ? base : "\(base)-\(n)") + (ext.map { ".\($0)" } ?? "")
+            let candidate = parent.isEmpty ? fullName : parent + "/" + fullName
+            if !existingPaths.contains(candidate) { return candidate }
+            n += 1
+        }
+    }
+
+    private func resolvedTargetPath() -> String? {
         let t = title.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty else { return nil }
         let name = fileName.trimmingCharacters(in: .whitespaces)
@@ -1301,7 +1541,7 @@ private struct NewDocsItemSheet: View {
     }
 
     private func create() {
-        guard let path = targetPath else { return }
+        guard let path = resolvedTargetPath() else { return }
         let t = title.trimmingCharacters(in: .whitespaces)
         do {
             if item.category {
@@ -1323,13 +1563,11 @@ private struct NewDocsItemSheet: View {
     }
 }
 
-/// Renames a page's file or a section's folder (links to it are fixed), and a section's label.
 private struct RenameDocsSheet: View {
-    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     let project: Project
     let node: DocsNode
-    let rename: (String) -> Bool
+    let rename: (String, String?) -> Bool
     @State private var name = ""
     @State private var label = ""
 
@@ -1375,27 +1613,18 @@ private struct RenameDocsSheet: View {
         guard let newName else { return }
         let dir = DocsLinks.directory(of: node.path)
         let target = dir.isEmpty ? newName : dir + "/" + newName
-        if target != node.path, !rename(target) { return }
-        if node.isCategory {
+        let newLabel: String? = {
+            guard node.isCategory else { return nil }
             let l = label.trimmingCharacters(in: .whitespaces)
-            if !l.isEmpty && l != node.title { setLabel(l, folder: target) }
+            return !l.isEmpty && l != node.title ? l : nil
+        }()
+        if target != node.path || newLabel != nil {
+            guard rename(target, newLabel) else { return }
         }
-        model.docsVersion += 1
         dismiss()
-    }
-
-    /// Writes the label into `_category_.json`, keeping its other keys.
-    private func setLabel(_ label: String, folder: String) {
-        let url = project.url.appendingPathComponent(folder).appendingPathComponent("_category_.json")
-        var obj = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-        obj["label"] = label
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
-            try? data.write(to: url)
-        }
     }
 }
 
-/// New `.claude/rules/<name>.md` (Claude Code loads rules on its own).
 private struct NewRuleSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -1439,8 +1668,6 @@ private struct NewRuleSheet: View {
     }
 }
 
-/// "Ask the agent": an instruction for a page, a fragment of it, or the docs as a whole. Starts a session in the
-/// project checkout; the page shows the agent's edits as they land.
 private struct DocsAgentSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -1480,9 +1707,9 @@ private struct DocsAgentSheet: View {
                 .padding(6)
                 .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
-            if model.enabledAgents.count > 1 {
+            if model.enabledAgents(for: project.id).count > 1 {
                 Picker("Agent", selection: $agentID) {
-                    ForEach(model.enabledAgents, id: \.agentID) { Text($0.displayName).tag($0.agentID) }
+                    ForEach(model.enabledAgents(for: project.id), id: \.agentID) { Text($0.displayName).tag($0.agentID) }
                 }
                 .fixedSize()
             }
@@ -1501,7 +1728,7 @@ private struct DocsAgentSheet: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onAppear { agentID = model.state.settings.effectiveDefaultAgentID }
+        .onAppear { agentID = model.suggestedAgentID }
     }
 
     private func start() {

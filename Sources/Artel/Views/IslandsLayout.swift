@@ -2,50 +2,12 @@ import ArtelCore
 import AppKit
 import SwiftUI
 
-// IDE-style window ("islands"): a title bar with the project and branch widgets, a rail of section icons on the
-// left, and rounded panels on a darker canvas: the tool panel (agent sessions, tasks or projects) and the content.
-
 enum Islands {
-    static let radius: CGFloat = 10
-    static let gap: CGFloat = 6
-    static let railWidth: CGFloat = 46
-
-    private static func dynamic(light: NSColor, dark: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-        })
-    }
-
-    private static func rgb(_ hex: UInt32) -> NSColor {
-        NSColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-    }
-
-    /// Behind the islands: the title bar, the rail and the gaps.
-    static let canvas = dynamic(light: rgb(0xE4E6EB), dark: rgb(0x2B2D30))
-    static let island = dynamic(light: rgb(0xFFFFFF), dark: rgb(0x1E1F22))
-    static let stroke = dynamic(light: NSColor.black.withAlphaComponent(0.08), dark: NSColor.white.withAlphaComponent(0.06))
-    static let hover = dynamic(light: NSColor.black.withAlphaComponent(0.05), dark: NSColor.white.withAlphaComponent(0.06))
-    static let selection = dynamic(light: rgb(0xD5E1FF), dark: rgb(0x2E436E))
-    static let control = dynamic(light: NSColor.black.withAlphaComponent(0.15), dark: NSColor.white.withAlphaComponent(0.16))
+    static let hover = ArtelTheme.hover
+    static let selection = ArtelTheme.selection
+    static let control = ArtelTheme.hairlineStrong
 }
 
-/// A rounded panel on the canvas. It always takes the size it is given: content wider or taller than that is
-/// clipped at the island's edge (pinned to `alignment`) instead of growing the island over its neighbours.
-struct Island<Content: View>: View {
-    var alignment: Alignment = .center
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        content
-            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: alignment)
-            .background(Islands.island)
-            .clipShape(RoundedRectangle(cornerRadius: Islands.radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: Islands.radius, style: .continuous).strokeBorder(Islands.stroke))
-    }
-}
-
-/// A button's label that drops its title in a narrow panel.
 struct CompactableLabel: View {
     let title: String
     let systemImage: String
@@ -60,7 +22,6 @@ struct CompactableLabel: View {
     }
 }
 
-/// Outlined button of the tool panel ("Add Folder").
 struct OutlineButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         OutlineButton(configuration: configuration)
@@ -84,10 +45,8 @@ struct OutlineButtonStyle: ButtonStyle {
     }
 }
 
-/// Borderless icon button with a hover background (panel header, title bar).
 struct IconButtonStyle: ButtonStyle {
     var size: CGFloat = 26
-    /// A toggle that is on: highlighted like a selected row.
     var on = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -114,12 +73,8 @@ struct IconButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Window chrome
-
-/// Width the traffic lights take at the window's top-left corner (the window hides the system title bar).
 let trafficLightsWidth: CGFloat = 78
 
-/// Empty canvas that moves the window when dragged and zooms it on a double click, like a title bar.
 struct WindowDragArea: View {
     @Environment(AppModel.self) private var model
 
@@ -131,121 +86,84 @@ struct WindowDragArea: View {
     }
 }
 
-/// The tool panel's header, in the window's top row next to the traffic lights: the section's title, its options
-/// and the hide button. The row doubles as the title bar (drag, double click).
 struct PanelHeader: View {
     @Environment(AppModel.self) private var model
     @Binding var visible: Bool
 
     var body: some View {
-        HStack(spacing: 2) {
-            Text(title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-            Spacer(minLength: 8)
+        HStack(spacing: 4) {
+            if model.section != .workspace {
+                Text(model.section.title).font(.headline).lineLimit(1)
+            }
+            Spacer(minLength: 0)
             if model.section == .workspace {
+                WorkspaceLaunchMenu()
                 AgentSessionsOptionsMenu()
             }
-            Button { withAnimation(.easeOut(duration: 0.15)) { visible = false } } label: {
-                Label("Hide", systemImage: "minus")
-            }
-            .buttonStyle(IconButtonStyle())
-            .help("Hide the panel (⌃⌘S, or click the section's icon)")
+            SidebarToggle(visible: $visible)
         }
-        .focusEffectDisabled()
         .padding(.leading, trafficLightsWidth)
-        .padding(.trailing, 8)
+        .padding(.trailing, 10)
         .frame(maxHeight: .infinity)
         .background(WindowDragArea())
     }
-
-    private var title: String {
-        switch model.section {
-        case .workspace: "Agent Sessions"
-        case .tasks: "Tasks"
-        case .projects: "Projects"
-        }
-    }
 }
 
-// MARK: - Rail
-
-/// Section icons, then adding a project and a task. Clicking the open section's icon hides or shows its tool panel,
-/// as in the IDE. Its empty space moves the window.
-struct ToolRail: View {
-    @Environment(AppModel.self) private var model
-    @Binding var panelVisible: Bool
+struct SidebarToggle: View {
+    @Binding var visible: Bool
 
     var body: some View {
-        VStack(spacing: 6) {
-            ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
-                RailButton(symbol: section.symbol, selected: model.section == section,
-                           help: "\(section.title) (⌥⌘\(index + 1))") {
-                    if model.section == section {
-                        withAnimation(.easeOut(duration: 0.15)) { panelVisible.toggle() }
-                    } else {
-                        model.section = section
-                        panelVisible = true
-                    }
-                }
-            }
-            Rectangle().fill(Islands.control).frame(width: 22, height: 1).padding(.vertical, 4)
-            RailButton(symbol: "folder.badge.plus", selected: false, help: "Add a project (⇧⌘O)") {
-                ProjectPicker.present(model)
-            }
-            RailButton(symbol: "square.and.pencil", selected: false, help: "New task (⌘N)") {
-                model.requestNewTask()
-            }
-            .disabled(model.state.projects.isEmpty)
-            WindowDragArea()
+        Button { visible.toggle() } label: {
+            Label(visible ? "Hide Sidebar" : "Show Sidebar", systemImage: "sidebar.left")
         }
-        .padding(.top, 4)
-        .frame(width: Islands.railWidth)
+        .buttonStyle(IconButtonStyle())
+        .help("Toggle sidebar (⌃⌘S)")
     }
 }
 
-private struct RailButton: View {
-    let symbol: String
-    let selected: Bool
-    let help: String
-    let action: () -> Void
-    @State private var hovering = false
-    @Environment(\.isEnabled) private var enabled
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 16))
-                .frame(width: 34, height: 34)
-                .foregroundStyle(selected ? Color.white : Color.primary.opacity(enabled ? 0.75 : 0.3))
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(selected ? Color.accentColor : hovering && enabled ? Islands.hover : .clear))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .onHover { hovering = $0 }
-        .help(help)
-        .accessibilityLabel(help)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-}
-
-// MARK: - Tool panel
-
-/// The tool panel's body (its header is `PanelHeader`): the section's actions and list, Settings at the bottom.
-struct ToolPanel: View {
+private struct SectionSwitcher: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
+                let selected = model.section == section
+                Button { model.section = section } label: {
+                    Label(section.title, systemImage: section.symbol)
+                        .foregroundStyle(selected ? Color.primary : ArtelTheme.muted)
+                }
+                .buttonStyle(IconButtonStyle(size: 30, on: selected))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help("\(section.title) (⌥⌘\(index + 1))")
+            }
+            Spacer(minLength: 0)
+            if model.section != .workspace {
+                WorkspaceLaunchMenu()
+            }
+            Button { openSettings() } label: { Label("Settings", systemImage: "gearshape") }
+                .buttonStyle(IconButtonStyle(size: 30))
+                .help("Settings (⌘,)")
+        }
+        .font(.system(size: 14))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) { Divider() }
+    }
+}
+
+struct ToolPanel: View {
+    @Environment(AppModel.self) private var model
     var searchFocused: FocusState<Bool>.Binding
-    @State private var search = ""
-    @State private var searching = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             switch model.section {
             case .workspace:
-                AgentSessionsActions(searching: $searching, search: $search)
-                    .padding(12)
-                ProjectTree(mode: .agentSessions, search: searching ? search : "")
+                ProjectTree(mode: .agentSessions, searchFocused: searchFocused)
+                if model.state.settings.limits.enabled {
+                    SidebarLimits()
+                }
             case .tasks:
                 TasksPanelActions(searchFocused: searchFocused)
                     .padding(12)
@@ -258,21 +176,15 @@ struct ToolPanel: View {
                 .lineLimit(1)
                 .padding(12)
                 ProjectsList()
+            case .agents:
+                AgentsPanel()
             }
-
-            Button { openSettings() } label: {
-                Label("Settings", systemImage: "gearshape").labelStyle(.titleAndIcon)
-                    .padding(.horizontal, 6)
-            }
-            .buttonStyle(IconButtonStyle(size: 28))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            SectionSwitcher()
         }
         .focusEffectDisabled()
     }
 }
 
-/// Projects section: "Add Folder", then the selected project's Files toggle, code editor, Finder and settings.
 private struct ProjectsPanelActions: View {
     @Environment(AppModel.self) private var model
     let compact: Bool
@@ -311,7 +223,6 @@ private struct ProjectsPanelActions: View {
     }
 }
 
-/// Tasks section: the task search (⌘F) and the filters, for the board and the list below.
 private struct TasksPanelActions: View {
     @Environment(AppModel.self) private var model
     var searchFocused: FocusState<Bool>.Binding
@@ -345,88 +256,53 @@ private struct TasksPanelActions: View {
     }
 }
 
-/// "New Session ▾", "Add Folder", the filter and the search of the agent sessions panel.
-private struct AgentSessionsActions: View {
+private struct WorkspaceLaunchMenu: View {
     @Environment(AppModel.self) private var model
-    @Binding var searching: Bool
-    @Binding var search: String
-    @FocusState private var searchFocused: Bool
 
     var body: some View {
-        VStack(spacing: 8) {
-            // A narrow panel drops the buttons' titles rather than overflowing.
-            ViewThatFits(in: .horizontal) {
-                buttons(compact: false)
-                buttons(compact: true)
+        Menu {
+            Button("New Session…") {
+                model.newSessionRequest = NewSessionRequest(projectID: model.currentProject?.id)
             }
-            .lineLimit(1)
-            if searching {
-                TextField("Filter", text: $search)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($searchFocused)
-                    .onExitCommand { searching = false; search = "" }
-            }
-        }
-    }
-
-    private func buttons(compact: Bool) -> some View {
-        HStack(spacing: 8) {
-            // Split button: the left part starts a session, the arrow opens the menu.
-            HStack(spacing: 0) {
-                Button { model.newSessionRequest = NewSessionRequest(projectID: model.currentProject?.id) } label: {
-                    CompactableLabel(title: "New Session", systemImage: "asterisk", compact: compact)
-                        .fixedSize()
-                        .padding(.horizontal, compact ? 7 : 10)
-                        .frame(height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("New session without a task (\(AppShortcuts.newSessionWithoutTask.display))")
-                Rectangle().fill(Islands.control).frame(width: 1, height: 16)
-                Menu {
-                    Button("New Task…") { model.requestNewTask() }
-                    Divider()
-                    ForEach(model.state.projects) { project in
-                        Button("New Session in \(project.name)…") {
-                            model.newSessionRequest = NewSessionRequest(projectID: project.id)
-                        }
-                    }
-                } label: {
-                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
-                        .frame(width: 26, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-            }
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Islands.control))
             .disabled(model.state.projects.isEmpty || !model.isReady)
-
-            Button { ProjectPicker.present(model) } label: {
-                CompactableLabel(title: "Add Folder", systemImage: "folder", compact: compact).fixedSize()
+            Button("New Terminal") { model.splitWithTerminal(nil) }
+                .disabled(!model.canOpenTerminal)
+            Menu("New Terminal with Profile") {
+                ForEach(model.state.settings.terminalProfiles.items) { profile in
+                    Button(profile.name) { model.splitWithTerminal(nil, profileID: profile.id) }
+                        .disabled(!model.canOpenTerminal)
+                }
+                Divider()
+                ManageTerminalProfiles()
             }
-            .buttonStyle(OutlineButtonStyle())
-            .help("Add a project (⇧⌘O), or drag a folder from Finder")
-
-            Spacer(minLength: 0)
-            Button {
-                searching.toggle()
-                if searching { searchFocused = true } else { search = "" }
-            } label: { Label("Search", systemImage: "magnifyingglass") }
-                .buttonStyle(IconButtonStyle())
-                .help("Filter sessions and tasks by name")
+            Divider()
+            Button("New Task…") { model.requestNewTask() }.disabled(model.state.projects.isEmpty)
+            Button("Add Project…") { ProjectPicker.present(model) }
+            if !model.state.projects.isEmpty {
+                Divider()
+                ForEach(model.state.projects) { project in
+                    Menu(project.name) {
+                        Button("New Session…") { model.newSessionRequest = NewSessionRequest(projectID: project.id) }
+                            .disabled(!model.isReady)
+                        Button("New Terminal") { model.startTerminal(project: project) }
+                            .disabled(!model.canOpenTerminal)
+                    }
+                }
+            }
+        } label: {
+            Label("New", systemImage: "plus")
         }
+        .menuStyle(.button)
+        .buttonStyle(IconButtonStyle())
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("New session, terminal, task or project")
     }
 }
 
-/// ⋮ menu of the agent sessions panel: what the tree shows.
 private struct AgentSessionsOptionsMenu: View {
     @AppStorage(ProjectTree.showTasksKey) private var showTasks = true
     @AppStorage(ProjectTree.showArchivesKey) private var showArchives = true
-    @AppStorage(ProjectTree.collapsedKey) private var collapsedRaw = ""
-    @AppStorage(ProjectTree.collapsedGroupsKey) private var collapsedGroupsRaw = ""
     @Environment(AppModel.self) private var model
 
     var body: some View {
@@ -434,10 +310,10 @@ private struct AgentSessionsOptionsMenu: View {
             Toggle("Show Tasks Without a Session", isOn: $showTasks)
             Toggle("Show Archived Sessions", isOn: $showArchives)
             Divider()
-            Button("Expand All") { collapsedRaw = ""; collapsedGroupsRaw = "" }
-            Button("Collapse All") { collapsedRaw = model.state.projects.map(\.id.uuidString).sorted().joined(separator: ",") }
+            Button("Expand All") { model.expandAllSidebar() }
+            Button("Collapse All") { model.collapseAllSidebar() }
         } label: {
-            Label("Options", systemImage: "ellipsis").rotationEffect(.degrees(90))
+            Label("Options", systemImage: "ellipsis")
         }
         .menuStyle(.button)
         .buttonStyle(IconButtonStyle())
@@ -447,35 +323,53 @@ private struct AgentSessionsOptionsMenu: View {
     }
 }
 
-/// Drag handle between the tool panel and the content.
 struct PanelResizeHandle: View {
-    /// The stored width (the operator's choice).
     @Binding var width: Double
-    /// The width shown now (the stored one capped by the window): a drag starts from it.
+    @Binding var liveWidth: Double?
     var current: Double
     var range: ClosedRange<Double>
     @State private var start: Double?
+    @State private var hovering = false
 
     var body: some View {
         Color.clear
-            .frame(width: Islands.gap)
+            .frame(width: 8)
             .contentShape(Rectangle())
             .onHover { inside in
+                guard hovering != inside else { return }
+                hovering = inside
                 if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            }
+            .onDisappear {
+                if hovering {
+                    hovering = false
+                    NSCursor.pop()
+                }
+                if let finalWidth = liveWidth {
+                    width = finalWidth
+                    liveWidth = nil
+                }
+                start = nil
             }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
                     let base = start ?? current
                     start = base
-                    width = min(range.upperBound, max(range.lowerBound, base + value.translation.width))
+                    liveWidth = min(range.upperBound, max(range.lowerBound, base + value.translation.width))
                 }
-                .onEnded { _ in start = nil })
+                .onEnded { value in
+                    if let base = start {
+                        width = min(range.upperBound, max(range.lowerBound, base + value.translation.width))
+                    } else if let finalWidth = liveWidth {
+                        width = finalWidth
+                    }
+                    liveWidth = nil
+                    start = nil
+                })
     }
 }
 
 extension AppModel {
-    /// The project of the title bar widget: the documentation's project in Projects, else the one picked in the
-    /// tree or the focused session's.
     var currentProject: Project? {
         if let id = docsProjectID, let p = project(id) { return p }
         return focusedProjectID.flatMap(project)
@@ -484,11 +378,10 @@ extension AppModel {
     func selectCurrentProject(_ id: UUID) {
         guard id != docsProjectID else { return }
         docsProjectID = id
-        docsPath = nil  // the project's docs home page
+        docsPath = nil
         docsSearch = ""
     }
 
-    /// Archived sessions without a task of a project, newest first.
     func noTasks(of project: Project) -> [ArtelTask] {
         visibleNoTasks(of: project).sorted { $0.updated > $1.updated }
     }

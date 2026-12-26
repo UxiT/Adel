@@ -54,7 +54,6 @@ private func tempDir() throws -> URL {
             #expect(TaskStatus(stored: raw) == status)
         }
         #expect(TaskStatus(stored: "whatever") == nil)
-        // History lines with old statuses still decode.
         let entry = try JSONDecoder().decode(TaskStatus.self, from: Data(#""plan-review""#.utf8))
         #expect(entry == .inProgress)
     }
@@ -83,6 +82,17 @@ private func tempDir() throws -> URL {
 }
 
 @Suite struct TaskStoreTests {
+    @Test func existingProjectsKeepTheirPrefix() throws {
+        let project = Project(name: "p", path: "/p", taskPrefix: "OPS")
+        let data = try JSONEncoder().encode(project)
+        #expect(try JSONDecoder().decode(Project.self, from: data).taskPrefix == "OPS")
+
+        var old = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        old.removeValue(forKey: "taskPrefix")
+        let legacy = try JSONDecoder().decode(Project.self, from: JSONSerialization.data(withJSONObject: old))
+        #expect(legacy.taskPrefix == "ARTEL")
+    }
+
     @Test func slugs() {
         #expect(TaskStore.slug("Форма логина") == "forma-logina")
         #expect(TaskStore.slug("  Fix: API v2!! ") == "fix-api-v2")
@@ -95,13 +105,13 @@ private func tempDir() throws -> URL {
         defer { try? FileManager.default.removeItem(at: root) }
         var project = Project(name: "p", path: root.path)
         let a = try TaskStore.create(project: project, title: "Первая", existing: [])
-        #expect(a.taskID == "ARTEL-1")
-        #expect(a.directory.lastPathComponent == "ARTEL-1-pervaa" || a.directory.lastPathComponent.hasPrefix("ARTEL-1-"))
+        #expect(a.taskID == "ADEL-1")
+        #expect(a.directory.lastPathComponent == "ADEL-1-pervaa" || a.directory.lastPathComponent.hasPrefix("ADEL-1-"))
         project.taskPrefix = "OPS"
         let b = try TaskStore.create(project: project, title: "Вторая", existing: [a])
-        #expect(b.taskID == "OPS-2")  // numbering is shared across prefixes
+        #expect(b.taskID == "OPS-2")
         let loaded = TaskStore.load(project).sorted { $0.taskID < $1.taskID }
-        #expect(loaded.map(\.taskID) == ["ARTEL-1", "OPS-2"])
+        #expect(loaded.map(\.taskID) == ["ADEL-1", "OPS-2"])
         #expect(loaded[0].body.contains("## Acceptance criteria"))
         let ignore = try String(contentsOf: root.appendingPathComponent(".artel/.gitignore"), encoding: .utf8)
         #expect(ignore.contains("tasks/*/logs/"))
@@ -126,6 +136,24 @@ private func tempDir() throws -> URL {
         #expect(ref1.hasPrefix("![shot.png](attachments/shot.png) @/"))
         #expect(ref2.hasPrefix("![shot-2.png](attachments/shot-2.png)"))
         #expect(FileManager.default.fileExists(atPath: task.attachmentsDir.appendingPathComponent("shot-2.png").path))
+    }
+
+    @Test func captureLogsClonesAndUpdatesAtomically() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("transcript.jsonl")
+        let taskDir = root.appendingPathComponent("task", isDirectory: true)
+        try FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
+        try "line1\nline2\n".write(to: source, atomically: true, encoding: .utf8)
+
+        try TaskStore.captureLogs(sessionID: "s1", in: taskDir, transcript: source)
+        let target = taskDir.appendingPathComponent("logs/s1-transcript.log")
+        #expect(try String(contentsOf: target, encoding: .utf8) == "line1\nline2\n")
+
+        try TaskStore.captureLogs(sessionID: "s1", in: taskDir, transcript: source)
+        try "line1\nline2\nline3\n".write(to: source, atomically: true, encoding: .utf8)
+        try TaskStore.captureLogs(sessionID: "s1", in: taskDir, transcript: source)
+        #expect(try String(contentsOf: target, encoding: .utf8) == "line1\nline2\nline3\n")
     }
 }
 
@@ -157,12 +185,43 @@ private func tempDir() throws -> URL {
         #expect(fm.fileExists(atPath: wt.appendingPathComponent("a.txt").path))
         #expect(!fm.fileExists(atPath: wt.appendingPathComponent(".artel").path))
         #expect(git.currentBranch(wt.path) == "artel/ARTEL-1-t")
-        try git.ensureWorktree(repo: repo.path, path: wt.path, branch: "artel/ARTEL-1-t", base: "main", taskDir: ".artel")  // idempotent
+        try git.ensureWorktree(repo: repo.path, path: wt.path, branch: "artel/ARTEL-1-t", base: "main", taskDir: ".artel")
 
-        // Removed worktree with an existing branch is recreated from that branch.
         _ = try git.git(["worktree", "remove", "--force", wt.path], in: repo.path)
         try git.ensureWorktree(repo: repo.path, path: wt.path, branch: "artel/ARTEL-1-t", base: "main", taskDir: ".artel")
         #expect(git.currentBranch(wt.path) == "artel/ARTEL-1-t")
+    }
+
+    @Test func commitPreviewSeparatesSharedFolderFromScope() {
+        let scope = LegacyAide.projectDirName
+        let folder = "\(scope)/tasks/SHOP-1-demo"
+        let changes = [" M \(folder)/history.jsonl", "MM \(folder)/task.md", "?? \"\(folder)/Release notes.md\""]
+        let preview = TaskCommitPreview(taskDir: scope, changes: changes)
+        #expect(preview.taskDir == scope)
+        #expect(preview.directory == folder)
+        #expect(preview.files.map(\.status) == ["M", "MM", "??"])
+        #expect(preview.files.map { preview.displayPath($0.path) } == ["history.jsonl", "task.md", "Release notes.md"])
+        #expect(preview.files.map(\.line) == changes)
+    }
+
+    @Test func commitPreviewKeepsBothSidesOfRename() throws {
+        let preview = TaskCommitPreview(taskDir: ".artel", changes: [
+            "RM .artel/tasks/SHOP-10/task.md -> .artel/tasks/SHOP-1/task.md",
+            " D .artel/tasks/SHOP-1/history.jsonl"
+        ])
+        #expect(preview.directory == ".artel/tasks")
+        let renamed = try #require(preview.files.first)
+        let previous = try #require(renamed.previousPath)
+        #expect(preview.displayPath(previous) == "SHOP-10/task.md")
+        #expect(preview.displayPath(renamed.path) == "SHOP-1/task.md")
+    }
+
+    @Test func commitPreviewPreservesUnrelatedAndQuotedPaths() {
+        let paths = [" M .artel/tasks/SHOP-1/task.md", "A  .artel/project.md", "?? \".artel/a -> b.md\""]
+        let preview = TaskCommitPreview(taskDir: ".artel", changes: paths)
+        #expect(preview.directory == ".artel")
+        #expect(preview.files.map { preview.displayPath($0.path) } == ["tasks/SHOP-1/task.md", "project.md", "a -> b.md"])
+        #expect(preview.files.allSatisfy { $0.previousPath == nil })
     }
 
     @Test func commitArtelLeavesOtherStagedChanges() throws {
@@ -240,7 +299,6 @@ private func tempDir() throws -> URL {
         "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t",
     ]) { $1 })
 
-    /// Repo with a.txt on main and a task worktree on branch "task".
     func setUp() throws -> (repo: String, wt: String) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("artel-m-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -266,16 +324,16 @@ private func tempDir() throws -> URL {
         _ = try git.git(["add", "-A"], in: wt)
         _ = try git.git(["commit", "-qm", "work"], in: wt)
         files = try git.taskDiff(worktree: wt, base: "main")
-        #expect(files.map(\.path) == ["a.txt", "b.txt"])  // still visible after commit
+        #expect(files.map(\.path) == ["a.txt", "b.txt"])
     }
 
     @Test func removesWorktreeAndMergedBranch() throws {
         let (repo, wt) = try setUp()
         try git.removeWorktree(repo: repo, path: wt)
         #expect(!FileManager.default.fileExists(atPath: wt))
-        try git.deleteBranch(repo: repo, branch: "task", force: false)  // nothing on it → merged
+        try git.deleteBranch(repo: repo, branch: "task", force: false)
         #expect(!git.branchExists("task", repo: repo))
-        try git.removeWorktree(repo: repo, path: wt)  // already gone: no error
+        try git.removeWorktree(repo: repo, path: wt)
     }
 
     @Test func parsesRenamesAndDeletes() {
@@ -294,6 +352,56 @@ private func tempDir() throws -> URL {
         let files = Git.parseUnifiedDiff(text)
         #expect(files.map(\.kind) == [.renamed, .deleted])
         #expect(files[0].path == "new.txt" && files[1].path == "gone.txt" && files[1].deletions == 1)
+    }
+
+    @Test func workingDiffAndChangeSummary() throws {
+        let (repo, _) = try setUp()
+        try "one\nTWO\nthree\n".write(toFile: repo + "/a.txt", atomically: true, encoding: .utf8)
+        try "brand new\n".write(toFile: repo + "/new.txt", atomically: true, encoding: .utf8)
+        let files = try git.workingDiff(repo: repo)
+        #expect(files.map(\.path) == ["a.txt", "new.txt"])
+        let summary = ChangeSummary.from(files, commitsAhead: 2)
+        #expect(summary.filesChanged == 2)
+        #expect(summary.added == 1 && summary.modified == 1 && summary.deleted == 0 && summary.renamed == 0)
+        #expect(summary.additions == 2 && summary.deletions == 1)
+        #expect(summary.commitsAhead == 2)
+        #expect(git.quickChangeCount(in: repo) == 2)
+    }
+
+    @Test func untrackedDiffHandlesBinaryEmptyLargeAndNoTrailingNewline() throws {
+        let (repo, _) = try setUp()
+        try "alpha\nbeta".write(toFile: repo + "/no-nl.txt", atomically: true, encoding: .utf8)
+        try Data().write(to: URL(fileURLWithPath: repo + "/empty.txt"))
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02]).write(to: URL(fileURLWithPath: repo + "/pic.bin"))
+        let big = String(repeating: "a", count: Git.maxUntrackedFileBytes + 2048)
+        try big.write(toFile: repo + "/large.txt", atomically: true, encoding: .utf8)
+
+        let files = try git.workingDiff(repo: repo)
+        let byPath = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0) })
+
+        let noNL = try #require(byPath["no-nl.txt"])
+        #expect(noNL.kind == .added && noNL.additions == 2 && noNL.deletions == 0)
+        #expect(noNL.patch.contains("@@ -0,0 +1,2 @@\n+alpha\n+beta\n\\ No newline at end of file"))
+
+        let empty = try #require(byPath["empty.txt"])
+        #expect(empty.kind == .added && empty.additions == 0 && empty.deletions == 0)
+
+        let bin = try #require(byPath["pic.bin"])
+        #expect(bin.kind == .added && bin.additions == 0)
+        #expect(bin.patch.contains("Binary files /dev/null and b/pic.bin differ"))
+
+        let large = try #require(byPath["large.txt"])
+        #expect(large.kind == .added && large.additions == 0)
+        #expect(large.patch.contains("File too large to preview"))
+    }
+
+    @Test func untrackedDiffCapsFileCount() throws {
+        let (repo, _) = try setUp()
+        for i in 0..<(Git.maxUntrackedFiles + 15) {
+            try "x\n".write(toFile: repo + "/f-\(String(format: "%03d", i)).txt", atomically: true, encoding: .utf8)
+        }
+        let files = try git.workingDiff(repo: repo)
+        #expect(files.count == Git.maxUntrackedFiles)
     }
 }
 
@@ -315,10 +423,8 @@ private func tempDir() throws -> URL {
     }
 
     @Test func asksWhenNothingFits() throws {
-        // Swift package: no matching JetBrains IDE installed, no IntelliJ either → operator decides.
         #expect(JetBrainsIDE.autoChoice(forProjectAt: try project(["Package.swift"]), installed: installed) == nil)
         #expect(JetBrainsIDE.autoChoice(forProjectAt: try project(["requirements.txt"]), installed: installed) == nil)
-        // IntelliJ Ultimate is the universal fallback when present.
         #expect(JetBrainsIDE.autoChoice(forProjectAt: try project(["Package.swift"]), installed: ["com.jetbrains.intellij"]) == "com.jetbrains.intellij")
     }
 

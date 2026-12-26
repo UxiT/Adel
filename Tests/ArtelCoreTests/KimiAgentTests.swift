@@ -19,13 +19,13 @@ struct KimiAgentTests {
         #expect(cmd.contains(["--add-dir", "/tmp/t"]))
         #expect(!cmd.contains("--session"))
         #expect(!cmd.contains("--settings"))
-        #expect(!cmd.contains("сделай план"))  // the prompt is not in argv — it is typed into the TUI
+        #expect(!cmd.contains("сделай план"))
     }
 
     @Test func resumeCommandUsesSessionFlag() {
         let cmd = KimiCodeAgent().command(for: spec(conversationID: "abc", resume: true))
         #expect(cmd.contains(["--session", "abc"]))
-        #expect(!cmd.contains("--model") == false)  // the model stays on resume
+        #expect(!cmd.contains("--model") == false)
     }
 
     @Test func permissionModesMapToFlags() {
@@ -88,6 +88,26 @@ struct KimiAgentTests {
         #expect(try String(contentsOf: url, encoding: .utf8).contains("# >>> artel"))
     }
 
+    @Test func installConfigSkipsRewriteWhenUnchanged() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kimi-noop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("config.toml")
+        try "model = \"k3\"\n".write(to: url, atomically: true, encoding: .utf8)
+
+        try KimiCodeAgent.installConfig(hookBinary: "/a/artel-hook", to: url)
+        let firstContent = try String(contentsOf: url, encoding: .utf8)
+        let past = Date(timeIntervalSinceNow: -120)
+        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: url.path)
+        let mtimeBefore = (try FileManager.default.attributesOfItem(atPath: url.path))[.modificationDate] as? Date
+
+        try KimiCodeAgent.installConfig(hookBinary: "/a/artel-hook", to: url)
+        let mtimeAfter = (try FileManager.default.attributesOfItem(atPath: url.path))[.modificationDate] as? Date
+        let secondContent = try String(contentsOf: url, encoding: .utf8)
+        #expect(mtimeAfter == mtimeBefore)
+        #expect(secondContent == firstContent)
+    }
+
     @Test func hasSessionFindsIdInIndex() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kimi-idx-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -113,7 +133,6 @@ struct KimiAgentTests {
         let settings = try JSONDecoder.artel.decode(AppSettings.self, from: data)
         #expect(settings.defaultModel(for: ClaudeCodeAgent.id) == "opus")
         #expect(settings.defaultModel(for: KimiCodeAgent.id) == nil)
-        // and the new state encodes without the legacy key
         let encoded = try JSONEncoder.artel.encode(settings)
         #expect(!(String(data: encoded, encoding: .utf8) ?? "").contains("defaultModel\""))
     }
@@ -129,13 +148,11 @@ struct KimiAgentTests {
         var status = SessionStatus(activity: .ready)
         status = status.applying(HookEvent(artelSessionID: "a", name: "TurnStarted", clientType: "kimi_code_cli"))
         #expect(status.activity == .working)
-        // kimi background tasks (Notification) don't put the session into "waiting for input".
         status = status.applying(HookEvent(artelSessionID: "a", name: "Notification",
                                            notificationType: "task.completed", clientType: "kimi_code_cli"))
         #expect(status.activity == .working)
         status = status.applying(HookEvent(artelSessionID: "a", name: "Interrupt", clientType: "kimi_code_cli"))
         #expect(status.activity == .ready)
-        // Claude Code notifications work as before.
         var claude = SessionStatus(activity: .working)
         claude = claude.applying(HookEvent(artelSessionID: "a", name: "Notification",
                                            notificationType: "elicitation_dialog", message: "вопрос"))

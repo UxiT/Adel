@@ -109,7 +109,7 @@ import Testing
 
         let promoted = try NoTaskStore.promote(archive, project: project, existing: [existing],
                                                now: Date(timeIntervalSince1970: 3_000))
-        #expect(promoted.taskID == "ARTEL-2")
+        #expect(promoted.taskID == "ADEL-2")
         #expect(promoted.status == .done)
         #expect(promoted.title == "Разобраться с логами")
         #expect(promoted.created == archive.created)
@@ -124,7 +124,44 @@ import Testing
         #expect(TaskHistory.load(from: promoted.directory).contains {
             $0.kind == .note && $0.text.contains("no-task archive")
         })
-        #expect(Set(TaskStore.load(project).map(\.taskID)) == ["ARTEL-1", "ARTEL-2"])
+        #expect(Set(TaskStore.load(project).map(\.taskID)) == ["ADEL-1", "ADEL-2"])
         #expect(NoTaskStore.load(project).isEmpty)
+    }
+
+    @Test func cleanupChecksMtimeFirstAndConfirmsWhenExpired() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let project = Project(name: "p", path: root.path)
+        let now = Date()
+        let eightDaysAgo = now.addingTimeInterval(-8 * 24 * 60 * 60)
+        let oneDayAgo = now.addingTimeInterval(-24 * 60 * 60)
+
+        var freshMtime = session(id: "fresh-mtime")
+        freshMtime.projectID = project.id
+        let freshMtimeArchive = try NoTaskStore.archive(session: freshMtime, project: project, now: eightDaysAgo, runCleanup: false)
+
+        var expired = session(id: "expired")
+        expired.projectID = project.id
+        let expiredArchive = try NoTaskStore.archive(session: expired, project: project, now: eightDaysAgo, runCleanup: false)
+        try fm.setAttributes([.modificationDate: eightDaysAgo], ofItemAtPath: expiredArchive.file.path)
+
+        var confirmedRecent = session(id: "confirmed-recent")
+        confirmedRecent.projectID = project.id
+        let confirmedRecentArchive = try NoTaskStore.archive(session: confirmedRecent, project: project, now: oneDayAgo, runCleanup: false)
+        try fm.setAttributes([.modificationDate: eightDaysAgo], ofItemAtPath: confirmedRecentArchive.file.path)
+
+        var preservedBySession = session(id: "dir-name")
+        preservedBySession.projectID = project.id
+        let preservedArchive = try NoTaskStore.archive(session: preservedBySession, project: project, now: eightDaysAgo, runCleanup: false)
+        let renamedDir = NoTaskStore.root(project).appendingPathComponent("other-dir", isDirectory: true)
+        try fm.moveItem(at: preservedArchive.directory, to: renamedDir)
+        try fm.setAttributes([.modificationDate: eightDaysAgo], ofItemAtPath: renamedDir.appendingPathComponent("task.md").path)
+
+        NoTaskStore.cleanup(project, now: now, preserving: ["dir-name"])
+        #expect(fm.fileExists(atPath: freshMtimeArchive.directory.path))
+        #expect(!fm.fileExists(atPath: expiredArchive.directory.path))
+        #expect(fm.fileExists(atPath: confirmedRecentArchive.directory.path))
+        #expect(fm.fileExists(atPath: renamedDir.path))
     }
 }

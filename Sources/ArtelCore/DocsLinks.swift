@@ -1,22 +1,15 @@
 import Foundation
 
-/// Relative links between documentation pages: resolving them, writing new ones, and keeping them valid when
-/// pages or sections move.
 public enum DocsLinks {
-    /// `[text](target "title")`, `![alt](<a b.png>)`.
-    nonisolated(unsafe) static let inlineRE = try! NSRegularExpression(pattern: #"\]\(\s*(<[^>\n]+>|[^)\s]+)(\s+"[^"\n]*")?\s*\)"#)
-    /// `[id]: target` reference definitions.
-    nonisolated(unsafe) static let referenceRE = try! NSRegularExpression(pattern: #"(?m)^ {0,3}\[[^\]\n]+\]:\s*(<[^>\n]+>|\S+)"#)
-    /// `@path` imports (CLAUDE.md style, relative to the project root).
-    nonisolated(unsafe) static let importRE = try! NSRegularExpression(pattern: #"(?<![\w/@.])@([\w./-]+)"#)
+    static let inlineRE = try! NSRegularExpression(pattern: #"\]\(\s*(<[^>\n]+>|[^)\s]+)(\s+"[^"\n]*")?\s*\)"#)
+    static let referenceRE = try! NSRegularExpression(pattern: #"(?m)^ {0,3}\[[^\]\n]+\]:\s*(<[^>\n]+>|\S+)"#)
+    static let importRE = try! NSRegularExpression(pattern: #"(?<![\w/@.])@([\w./-]+)"#)
 
-    /// Directory of a project-relative file path ("" for the root).
     public static func directory(of path: String) -> String {
         let d = (path as NSString).deletingLastPathComponent
         return d == "." ? "" : d
     }
 
-    /// Path from directory `fromDir` to `target`, both relative to the project root.
     public static func relative(from fromDir: String, to target: String) -> String {
         let a = fromDir.split(separator: "/").map(String.init)
         let b = target.split(separator: "/").map(String.init)
@@ -26,8 +19,6 @@ public enum DocsLinks {
         return (up + b[i...]).joined(separator: "/")
     }
 
-    /// A link target as written in a page → project-relative path (no anchor), or nil for URLs, anchors and
-    /// absolute paths. `..` above the project root is refused.
     public static func resolve(_ target: String, fromPage page: String) -> String? {
         var t = target
         if t.hasPrefix("<") && t.hasSuffix(">") { t = String(t.dropFirst().dropLast()) }
@@ -49,24 +40,17 @@ public enum DocsLinks {
         return parts.isEmpty ? nil : parts.joined(separator: "/")
     }
 
-    /// A markdown link target for `target` written inside `page`.
     public static func target(_ target: String, fromPage page: String) -> String {
         let rel = relative(from: directory(of: page), to: target)
         return rel.contains(" ") ? "<\(rel)>" : rel
     }
 
-    // MARK: - Moving
-
-    /// Where `path` ends up after moving `from` (a file or a folder) to `to`; nil if unaffected.
     public static func moved(_ path: String, from: String, to: String) -> String? {
         if path == from { return to }
         if path.hasPrefix(from + "/") { return to + path.dropFirst(from.count) }
         return nil
     }
 
-    /// Rewrites the relative links of a page after a move. `oldPage` is where the page was (its links are relative
-    /// to that), `newPage` where it is now; `map` gives the new place of any moved target.
-    /// Fenced code is left alone. `@path` imports (project-root relative) are rewritten when `imports` is set.
     public static func rewrite(_ text: String, oldPage: String, newPage: String, imports: Bool = false,
                                map: (String) -> String?) -> String {
         var out = ""
@@ -127,10 +111,6 @@ public enum DocsLinks {
         return s
     }
 
-    /// Moves a page, diagram or section inside the project and fixes the links of every markdown file in `files`
-    /// (project-relative, their paths before the move): links into the moved item, and the moved pages' own links.
-    /// `importFiles` (CLAUDE.md and other context files) also get their `@path` imports rewritten.
-    /// Returns the files whose text changed (paths after the move).
     @discardableResult
     public static func move(_ from: String, to: String, root: URL, files: [String], importFiles: Set<String> = []) throws -> [String] {
         guard from != to else { return [] }
@@ -159,37 +139,93 @@ public enum DocsLinks {
     }
 }
 
-/// Full-text search over the documentation pages.
 public enum DocsSearch {
     public struct Hit: Identifiable, Hashable, Sendable {
         public var path: String
         public var title: String
-        /// 0-based line of the first match in the file.
         public var line: Int
         public var snippet: String
         public var matches: Int
         public var id: String { path }
     }
 
-    /// Pages matching every word of `query` (case and diacritics insensitive), title matches first.
     public static func search(_ query: String, pages: [(path: String, title: String, text: String)]) -> [Hit] {
         let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return [] }
         let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
         var hits: [(Hit, Int)] = []
         for page in pages {
-            let hay = page.title + "\n" + page.text
-            guard words.allSatisfy({ hay.range(of: $0, options: opts) != nil }) else { continue }
-            let lines = page.text.components(separatedBy: "\n")
-            let lineIndex = lines.firstIndex { l in words.contains { l.range(of: $0, options: opts) != nil } }
-            var snippet = lineIndex.map { lines[$0].trimmingCharacters(in: .whitespaces) } ?? ""
-            if snippet.count > 140, let w = words.first, let r = snippet.range(of: w, options: opts) {
-                let start = snippet.index(r.lowerBound, offsetBy: -50, limitedBy: snippet.startIndex) ?? snippet.startIndex
-                snippet = (start == snippet.startIndex ? "" : "…") + String(snippet[start...].prefix(140))
+            let firstWord = words[0]
+            let firstInTitle = page.title.range(of: firstWord, options: opts) != nil
+            let firstInText = firstInTitle ? nil : page.text.range(of: firstWord, options: opts)
+            guard firstInTitle || firstInText != nil else { continue }
+
+            var titleWords = firstInTitle ? 1 : 0
+            var firstTextMatches = [Range<String.Index>?](repeating: nil, count: words.count)
+            var searchedText = [Bool](repeating: false, count: words.count)
+            if !firstInTitle {
+                searchedText[0] = true
+                firstTextMatches[0] = firstInText
             }
-            let count = words.reduce(0) { n, w in n + occurrences(of: w, in: page.text, options: opts) }
-            let titleWords = words.filter { page.title.range(of: $0, options: opts) != nil }.count
-            hits.append((Hit(path: page.path, title: page.title, line: lineIndex ?? 0, snippet: snippet, matches: count), titleWords))
+
+            var allMatched = true
+            for i in 1..<words.count {
+                let w = words[i]
+                if page.title.range(of: w, options: opts) != nil {
+                    titleWords += 1
+                } else if let r = page.text.range(of: w, options: opts) {
+                    searchedText[i] = true
+                    firstTextMatches[i] = r
+                } else {
+                    allMatched = false
+                    break
+                }
+            }
+            guard allMatched else { continue }
+
+            var earliestMatch: String.Index?
+            var count = 0
+            for i in 0..<words.count {
+                let w = words[i]
+                let firstRange = searchedText[i] ? firstTextMatches[i] : page.text.range(of: w, options: opts)
+                if let r = firstRange {
+                    if let current = earliestMatch {
+                        if r.lowerBound < current { earliestMatch = r.lowerBound }
+                    } else {
+                        earliestMatch = r.lowerBound
+                    }
+                    count += 1 + occurrences(of: w, in: page.text, from: r.upperBound, options: opts)
+                }
+            }
+
+            var lineIndex = 0
+            var snippet = ""
+            if let matchPos = earliestMatch {
+                let utf8 = page.text.utf8
+                let matchUTF8 = matchPos.samePosition(in: utf8) ?? utf8.startIndex
+                let lineStart: String.Index
+                if let prevNL = utf8[..<matchUTF8].lastIndex(of: 0x0A) {
+                    lineStart = utf8.index(after: prevNL)
+                    var lines = 1
+                    var scan = utf8.startIndex
+                    while scan < prevNL {
+                        if utf8[scan] == 0x0A { lines += 1 }
+                        scan = utf8.index(after: scan)
+                    }
+                    lineIndex = lines
+                } else {
+                    lineStart = utf8.startIndex
+                }
+                let lineEnd = utf8[matchUTF8...].firstIndex(of: 0x0A) ?? utf8.endIndex
+                snippet = String(decoding: utf8[lineStart..<lineEnd], as: UTF8.self).trimmingCharacters(in: .whitespaces)
+                if let limit = snippet.index(snippet.startIndex, offsetBy: 140, limitedBy: snippet.endIndex),
+                   limit < snippet.endIndex,
+                   let w = words.first, let r = snippet.range(of: w, options: opts) {
+                    let start = snippet.index(r.lowerBound, offsetBy: -50, limitedBy: snippet.startIndex) ?? snippet.startIndex
+                    snippet = (start == snippet.startIndex ? "" : "…") + String(snippet[start...].prefix(140))
+                }
+            }
+            hits.append((Hit(path: page.path, title: page.title, line: lineIndex, snippet: snippet, matches: count), titleWords))
         }
         return hits.sorted { a, b in
             if a.1 != b.1 { return a.1 > b.1 }
@@ -198,9 +234,9 @@ public enum DocsSearch {
         }.map(\.0)
     }
 
-    static func occurrences(of word: String, in text: String, options: String.CompareOptions) -> Int {
+    static func occurrences(of word: String, in text: String, from start: String.Index? = nil, options: String.CompareOptions) -> Int {
         var n = 0
-        var range = text.startIndex..<text.endIndex
+        var range = (start ?? text.startIndex)..<text.endIndex
         while let r = text.range(of: word, options: options, range: range) {
             n += 1
             range = r.upperBound..<text.endIndex
@@ -209,10 +245,8 @@ public enum DocsSearch {
     }
 }
 
-/// Prompts for an agent asked to write or edit the documentation.
 public enum DocsPrompt {
     public struct Fragment: Equatable, Sendable {
-        /// 1-based, inclusive lines of the page file.
         public var firstLine: Int
         public var lastLine: Int
         public var text: String
@@ -247,7 +281,6 @@ public enum DocsPrompt {
         return out
     }
 
-    /// A short session name for the workspace card.
     public static func sessionName(page: String?, fragment: Bool) -> String {
         guard let page else { return "Docs" }
         let name = ((page as NSString).lastPathComponent as NSString).deletingPathExtension
@@ -256,8 +289,6 @@ public enum DocsPrompt {
 }
 
 extension DocsPrompt {
-    /// The fragment of `source` covered by a preview selection: the blocks' lines (0-based, end exclusive) when the
-    /// preview knows them, else the lines where the selected text starts.
     public static func fragment(source: String, firstLine: Int?, lastLine: Int?, selectedText: String) -> Fragment {
         let lines = source.components(separatedBy: "\n")
         if let first = firstLine, first >= 0, first < lines.count {
@@ -275,7 +306,6 @@ extension DocsPrompt {
         return Fragment(firstLine: 1, lastLine: max(lines.count, 1), text: selectedText)
     }
 
-    /// The fragment covered by an editor selection (UTF-16 range), widened to whole lines.
     public static func fragment(source: String, range: NSRange) -> Fragment? {
         let ns = source as NSString
         guard range.length > 0, range.location + range.length <= ns.length else { return nil }
@@ -288,14 +318,12 @@ extension DocsPrompt {
     }
 }
 
-/// Link completion in the page editor: after `](` it offers page paths, after `[[` whole links to pages.
 public enum DocsCompletion {
     public enum Mode: Sendable { case path, wiki }
 
     public struct Query: Equatable, Sendable {
         public var mode: Mode
         public var text: String
-        /// UTF-16 range the chosen item replaces.
         public var range: NSRange
     }
 
@@ -305,10 +333,9 @@ public enum DocsCompletion {
         public var insertion: String
     }
 
-    nonisolated(unsafe) static let pathRE = try! NSRegularExpression(pattern: #"\]\(([^)\s]*)$"#)
-    nonisolated(unsafe) static let wikiRE = try! NSRegularExpression(pattern: #"\[\[([^\]\n]*)$"#)
+    static let pathRE = try! NSRegularExpression(pattern: #"\]\(([^)\s]*)$"#)
+    static let wikiRE = try! NSRegularExpression(pattern: #"\[\[([^\]\n]*)$"#)
 
-    /// What is being completed at `caret` (UTF-16 offset), if anything.
     public static func query(in text: String, caret: Int) -> Query? {
         let ns = text as NSString
         guard caret <= ns.length else { return nil }
@@ -328,7 +355,6 @@ public enum DocsCompletion {
         return nil
     }
 
-    /// Pages matching the query (title or path), the current page excluded, at most `limit`.
     public static func candidates(_ query: Query, pages: [(path: String, title: String)], fromPage page: String,
                                   limit: Int = 30) -> [Candidate] {
         let q = query.text.trimmingCharacters(in: .whitespaces)

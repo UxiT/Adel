@@ -1,8 +1,6 @@
 import Foundation
 
-/// A node of the project file tree. Directories have `children` (possibly empty), files have nil.
 public struct FileNode: Identifiable, Hashable, Sendable {
-    /// Relative to the project root; "" for the root itself.
     public var path: String
     public var name: String
     public var children: [FileNode]?
@@ -17,30 +15,38 @@ public struct FileNode: Identifiable, Hashable, Sendable {
     }
 }
 
-/// The project's files as a tree: what git would track (honours .gitignore) plus the project docs.
 public enum ProjectFiles {
-    /// Safety cap for huge repositories.
     public static let maxFiles = 50_000
-    /// Skipped by the fallback scan of a folder that isn't a git repository.
     static let skippedFolders: Set<String> = [".git", "node_modules", ".build", "build", "DerivedData", ".venv", "venv",
                                               "__pycache__", "target", "dist", ".gradle", ".idea"]
 
-    /// Relative paths of the project's files: tracked + untracked-not-ignored (`git ls-files -co --exclude-standard`),
-    /// or a filesystem scan when git is unavailable or the folder isn't a repository.
     public static func list(root: URL, git: String?) -> [String] {
         if let git, let r = try? Shell.run(git, ["-C", root.path, "ls-files", "-z", "--cached", "--others",
                                                  "--exclude-standard", "--deduplicate"], timeout: 30), r.ok {
-            let fm = FileManager.default
+            var excluded: Set<String> = []
+            if let deleted = try? Shell.run(git, ["-C", root.path, "ls-files", "-z", "--deleted"], timeout: 30),
+               deleted.ok, !deleted.stdout.isEmpty {
+                for p in deleted.stdout.split(separator: "\0") {
+                    excluded.insert(String(p))
+                }
+            }
+            if FileManager.default.fileExists(atPath: root.appendingPathComponent(".gitmodules").path),
+               let staged = try? Shell.run(git, ["-C", root.path, "ls-files", "-z", "--stage"], timeout: 30),
+               staged.ok, !staged.stdout.isEmpty {
+                for entry in staged.stdout.split(separator: "\0") where entry.hasPrefix("160000 ") {
+                    if let tab = entry.firstIndex(of: "\t") {
+                        excluded.insert(String(entry[entry.index(after: tab)...]))
+                    }
+                }
+            }
             var out: [String] = []
             for p in r.stdout.split(separator: "\0") {
                 if out.count >= maxFiles { break }
+                if p.hasSuffix("/") { continue }
                 let path = String(p)
-                // Deleted-but-tracked files and submodule entries (directories) are skipped.
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: root.appendingPathComponent(path).path, isDirectory: &isDir), !isDir.boolValue else { continue }
+                if excluded.contains(path) { continue }
                 out.append(path)
             }
-            // Nothing from git (e.g. the folder is ignored by an enclosing repository): fall back to the scan.
             if !out.isEmpty { return out }
         }
         return scan(root: root)
@@ -60,7 +66,6 @@ public enum ProjectFiles {
                 continue
             }
             if url.lastPathComponent == ".DS_Store" { continue }
-            // The file's own location, not its symlink target.
             let path = url.standardizedFileURL.path
             guard path.hasPrefix(prefix) else { continue }
             out.append(String(path.dropFirst(prefix.count)))
@@ -68,7 +73,6 @@ public enum ProjectFiles {
         return out
     }
 
-    /// Builds the tree from relative file paths: folders first, then files, each in Finder order.
     public static func tree(_ paths: [String]) -> [FileNode] {
         final class Dir {
             var dirs: [String: Dir] = [:]
@@ -98,7 +102,6 @@ public enum ProjectFiles {
         return nodes(root, prefix: "")
     }
 
-    /// Folders that contain `path`, outermost first: "a/b/c.md" → ["a", "a/b"].
     public static func ancestors(of path: String) -> [String] {
         let parts = path.split(separator: "/").dropLast()
         return parts.indices.map { parts[...$0].joined(separator: "/") }

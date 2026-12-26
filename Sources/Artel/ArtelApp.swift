@@ -17,17 +17,18 @@ struct AppShortcut {
 }
 
 enum AppShortcuts {
+    static let findSession = AppShortcut(key: "k", modifiers: [.command, .shift])
     static let newSessionWithoutTask = AppShortcut(key: "t", modifiers: [.command, .shift])
 }
 
 @main
-struct ArtelApp: App {
+struct AdelApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var model = AppModel()
     @StateObject private var updater = Updater()
 
     var body: some Scene {
-        Window("Artel", id: "main") {
+        Window("Adel", id: "main") {
             ContentView()
                 .environment(model)
                 .frame(minWidth: 1000, minHeight: 600)
@@ -39,9 +40,8 @@ struct ArtelApp: App {
         }
         .defaultSize(width: 1500, height: 900)
         .windowStyle(.hiddenTitleBar)
-        .commands { ArtelCommands(model: model, updater: updater) }
+        .commands { AdelCommands(model: model, updater: updater) }
 
-        // The task window: not modal, so sessions stay usable while a task is open.
         Window("Task", id: TaskWindowScene.id) {
             TaskWindowScene()
                 .environment(model)
@@ -63,7 +63,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var model: AppModel?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Needed when launched as a bare executable (swift run): become a regular foreground app.
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         DebugSnapshot.startIfRequested()
@@ -83,7 +82,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    /// Unsaved documents (task texts, documentation pages): save, drop or stay.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model, !model.dirtyDocuments.isEmpty else { return .terminateNow }
         let alert = NSAlert()
@@ -100,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-struct ArtelCommands: Commands {
+struct AdelCommands: Commands {
     let model: AppModel
     let updater: Updater
 
@@ -112,10 +110,10 @@ struct ArtelCommands: Commands {
             Button("New Task…") { model.requestNewTask() }
                 .keyboardShortcut("n")
                 .disabled(model.state.projects.isEmpty)
-            Button("New Session with Same Settings") { model.repeatLastSession() }
+            Button(model.repeatLastPaneTitle) { model.repeatLastPane() }
                 .keyboardShortcut("t")
-                .disabled(model.state.projects.isEmpty)
-            Button("New Session Without Task…") { model.newSessionRequest = NewSessionRequest(projectID: model.focusedProjectID) }
+                .disabled(!model.canRepeatLastPane)
+            Button("New Session or Terminal…") { model.requestNewSession() }
                 .keyboardShortcut(AppShortcuts.newSessionWithoutTask.key, modifiers: AppShortcuts.newSessionWithoutTask.modifiers)
                 .disabled(model.state.projects.isEmpty)
             Button("Add Project…") { ProjectPicker.present(model) }
@@ -124,7 +122,6 @@ struct ArtelCommands: Commands {
                 .keyboardShortcut("t", modifiers: [.command, .option])
         }
         CommandGroup(replacing: .saveItem) {
-            // ⌘W closes the focused session in the main window (deliberate), and the window anywhere else.
             Button(model.closeCommandTitle) { model.closeCommand() }
                 .keyboardShortcut("w")
                 .disabled(model.closeCommandDisabled)
@@ -137,7 +134,6 @@ struct ArtelCommands: Commands {
             Divider()
         }
         CommandGroup(replacing: .sidebar) {
-            // The main window's tool panel (`ContentView` keeps it in the same defaults key).
             Button("Show / Hide Tool Panel") {
                 let key = "islands.panelVisible"
                 UserDefaults.standard.set(!(UserDefaults.standard.object(forKey: key) as? Bool ?? true), forKey: key)
@@ -163,11 +159,42 @@ struct ArtelCommands: Commands {
             .disabled(model.state.projects.isEmpty)
         }
         CommandMenu("Workspace") {
+            Button("Find Session…") {
+                model.section = .workspace
+                model.focusRequest = .sessionSearch
+            }
+            .keyboardShortcut(AppShortcuts.findSession.key, modifiers: AppShortcuts.findSession.modifiers)
+            Button("Toggle Quick Terminal") { model.toggleTerminalPanel() }
+                .keyboardShortcut("j", modifiers: [.command, .shift])
+                .disabled(model.section != .workspace || (model.selectedTab?.terminalPanel == nil && !model.canOpenTerminal))
             Button("Next Session Waiting for You") { model.focusNextAttention() }
                 .keyboardShortcut("j")
                 .disabled(model.attentionSessions.isEmpty)
             Button("Expand / Collapse") { model.toggleExpanded() }
                 .keyboardShortcut(.return)
+            Divider()
+            Button("New Terminal") { model.splitWithTerminal(nil) }
+                .keyboardShortcut("`", modifiers: .control)
+                .disabled(!model.canOpenTerminal)
+            Button("Split Right with Terminal") { model.splitWithTerminal(.horizontal) }
+                .keyboardShortcut("d")
+                .disabled(model.section != .workspace || !model.canOpenTerminal)
+            Button("Split Down with Terminal") { model.splitWithTerminal(.vertical) }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+                .disabled(model.section != .workspace || !model.canOpenTerminal)
+            Button("Equalize Pane Sizes") { model.equalizePanes() }
+                .disabled(model.section != .workspace)
+            Menu("Focus Pane") {
+                Button("Left") { model.focusPane(.left) }
+                    .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                Button("Right") { model.focusPane(.right) }
+                    .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                Button("Up") { model.focusPane(.up) }
+                    .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                Button("Down") { model.focusPane(.down) }
+                    .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+            }
+            .disabled(model.section != .workspace)
             Divider()
             ForEach(0..<9) { i in
                 Button("Session \(i + 1)") { model.focus(index: i) }

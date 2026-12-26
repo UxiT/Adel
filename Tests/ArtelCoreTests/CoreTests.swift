@@ -45,6 +45,19 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         #expect(back.lastAssistantMessage == "Готово")
         #expect(back.claudeSessionID == "conv-1")
     }
+
+    @Test func truncatesLargeToolSummaryBeforeReplacingNewlines() {
+        let exact = String(repeating: "a", count: 200)
+        let exactEvent = event("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": exact]])
+        #expect(exactEvent.toolSummary == exact)
+
+        let huge = "echo line1\nline2\n" + String(repeating: "x\n", count: 50_000)
+        let hugeEvent = event("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": huge]])
+        #expect(hugeEvent.toolSummary?.count == 201)
+        #expect(hugeEvent.toolSummary?.hasPrefix("echo line1 line2 ") == true)
+        #expect(hugeEvent.toolSummary?.hasSuffix("…") == true)
+        #expect(hugeEvent.toolSummary?.contains("\n") == false)
+    }
 }
 
 @Suite struct SessionStateMachine {
@@ -104,6 +117,74 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         #expect(s.message == "Bash: rm -rf build")
         s = s.applying(event("PostToolUse", ["tool_name": "Bash"]))
         #expect(s.activity == .working)
+    }
+
+    @Test func autoModePermissionRequestWaitsForPromptNotification() {
+        var s = fold([
+            event("UserPromptSubmit"),
+            event("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "swift test"], "permission_mode": "auto"]),
+            event("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "swift test"], "permission_mode": "auto"]),
+        ])
+        #expect(s.activity == .working)
+        #expect(s.pendingToolName == "Bash")
+        #expect(s.pendingToolSummary == "swift test")
+
+        s = s.applying(event("PostToolUse", ["tool_name": "Bash", "permission_mode": "auto"]))
+        #expect(s.activity == .working)
+        #expect(s.pendingToolName == nil)
+
+        var escalated = fold([
+            event("UserPromptSubmit"),
+            event("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "rm -rf build"], "permission_mode": "auto"]),
+            event("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "rm -rf build"], "permission_mode": "auto"]),
+            event("Notification", ["notification_type": "permission_prompt", "message": "Claude needs your permission", "permission_mode": "auto"]),
+        ])
+        #expect(escalated.activity == .waitingPermission)
+        #expect(escalated.pendingToolName == "Bash")
+        #expect(escalated.pendingToolSummary == "rm -rf build")
+        #expect(escalated.message == "Bash: rm -rf build")
+
+        escalated = escalated.applying(event("PermissionDenied", ["tool_name": "Bash"]))
+        #expect(escalated.activity == .working)
+        #expect(escalated.pendingToolName == nil)
+    }
+
+    @Test func subagentAndLatePermissionNotificationDoNotShowStaleApproval() {
+        let subagent = fold([
+            event("UserPromptSubmit"),
+            event("PreToolUse", ["tool_name": "Bash", "tool_input": ["command": "ls"]]),
+            event("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "ls"], "agent_id": "sub-1"]),
+        ])
+        #expect(subagent.activity == .working)
+
+        let afterPostTool = fold([
+            event("UserPromptSubmit"),
+            event("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "ls"]]),
+            event("PostToolUse", ["tool_name": "Bash"]),
+            event("Notification", ["notification_type": "permission_prompt", "message": "Claude needs your permission"]),
+        ])
+        #expect(afterPostTool.activity == .working)
+        #expect(afterPostTool.pendingToolName == nil)
+
+        let afterStop = fold([
+            event("UserPromptSubmit"),
+            event("Stop", ["last_assistant_message": "Done."]),
+            event("Notification", ["notification_type": "permission_prompt", "message": "Claude needs your permission"]),
+        ])
+        #expect(afterStop.activity == .idle)
+
+        let activeWithSubagent = fold([
+            event("SessionStart", ["source": "startup", "session_id": "main-conv"]),
+            event("UserPromptSubmit", ["session_id": "main-conv"]),
+            event("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "git push"], "session_id": "main-conv"]),
+            event("PreToolUse", ["tool_name": "Read", "tool_input": ["file_path": "/a"], "agent_id": "sub-1", "session_id": "sub-conv"]),
+            event("PermissionRequest", ["tool_name": "Bash", "tool_input": ["command": "ls"], "agent_id": "sub-1", "session_id": "sub-conv"]),
+            event("PostToolUse", ["tool_name": "Read", "agent_id": "sub-1", "session_id": "sub-conv"]),
+            event("Stop", ["last_assistant_message": "Sub done", "agent_id": "sub-1", "session_id": "sub-conv"]),
+        ])
+        #expect(activeWithSubagent.activity == .waitingPermission)
+        #expect(activeWithSubagent.pendingToolSummary == "git push")
+        #expect(activeWithSubagent.claudeSessionID == "main-conv")
     }
 
     @Test func idleNotificationDoesNotChangeState() {
@@ -171,6 +252,66 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         #expect(EventLog.read(sessionID: "s1", dir: dir).count == 2)
         #expect(EventLog.replay(sessionID: "missing", dir: dir) == nil)
     }
+
+    @Test func appendEncodedCreatesMissingDirLazily() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ev-\(UUID().uuidString.prefix(8))")
+        let nested = root.appendingPathComponent("a/b", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let encoded = try JSONEncoder.artel.encode(event("Stop", ["last_assistant_message": "done"]))
+        try EventLog.appendEncoded(encoded, sessionID: "s1", dir: nested)
+        #expect(EventLog.read(sessionID: "s1", dir: nested).map(\.lastAssistantMessage) == ["done"])
+    }
+
+    @Test func incrementalReadHandlesPartialWritesAndCompaction() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ev-inc-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try EventLog.append(event("SessionStart", ["source": "startup"]), dir: dir)
+        try EventLog.append(event("UserPromptSubmit", ["prompt": "one"]), dir: dir)
+
+        let r1 = EventLog.read(sessionID: "s1", fromOffset: 0, dir: dir)
+        #expect(r1.events.map(\.name) == ["SessionStart", "UserPromptSubmit"])
+        #expect(r1.nextOffset > 0)
+
+        let rEmpty = EventLog.read(sessionID: "s1", fromOffset: r1.nextOffset, dir: dir)
+        #expect(rEmpty.events.isEmpty)
+        #expect(rEmpty.nextOffset == r1.nextOffset)
+
+        let third = try JSONEncoder.artel.encode(event("Stop", ["last_assistant_message": "finished"]))
+        let split = third.count / 2
+        let url = dir.appendingPathComponent("s1.jsonl")
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: third.prefix(split))
+
+        let rPartial = EventLog.read(sessionID: "s1", fromOffset: r1.nextOffset, dir: dir)
+        #expect(rPartial.events.isEmpty)
+        #expect(rPartial.nextOffset == r1.nextOffset)
+
+        var rest = Data(third.dropFirst(split))
+        rest.append(0x0A)
+        try handle.write(contentsOf: rest)
+
+        let r2 = EventLog.read(sessionID: "s1", fromOffset: rPartial.nextOffset, dir: dir)
+        #expect(r2.events.map(\.name) == ["Stop"])
+        #expect(r2.events.first?.lastAssistantMessage == "finished")
+        #expect(r2.nextOffset > r1.nextOffset)
+
+        EventLog.compact(sessionID: "s1", maxLines: 1, dir: dir)
+        let rCompacted = EventLog.read(sessionID: "s1", fromOffset: r2.nextOffset, dir: dir)
+        #expect(rCompacted.events.map(\.name) == ["Stop"])
+        #expect(rCompacted.nextOffset < r2.nextOffset)
+    }
+
+    @Test func compactIfNeededChecksSizeThreshold() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ev-cmp-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for _ in 0..<5 { try EventLog.append(event("UserPromptSubmit"), dir: dir) }
+        EventLog.compactIfNeeded(sessionID: "s1", maxLines: 2, maxBytes: 1_048_576, dir: dir)
+        #expect(EventLog.read(sessionID: "s1", dir: dir).count == 5)
+        EventLog.compactIfNeeded(sessionID: "s1", maxLines: 2, maxBytes: 10, dir: dir)
+        #expect(EventLog.read(sessionID: "s1", dir: dir).count == 2)
+    }
 }
 
 @Suite struct SocketTests {
@@ -186,6 +327,52 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         let got = await it.next()
         #expect(got?.lastAssistantMessage == "hi")
         #expect(!HookSocket.send(payload, to: "/tmp/nobody-\(UUID().uuidString.prefix(6)).sock"))
+    }
+
+    @Test func stalledClientDoesNotBlockOtherClients() async throws {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("as-\(UUID().uuidString.prefix(8)).sock").path
+        let received = AsyncStream<HookEvent>.makeStream()
+        let server = HookServer(path: path) { received.continuation.yield($0) }
+        try server.start()
+        defer { server.stop() }
+
+        let stalledFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(stalledFD >= 0)
+        defer { if stalledFD >= 0 { close(stalledFD) } }
+        var addr = try #require(HookSocket.makeAddress(path))
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(stalledFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(connected == 0)
+
+        let start = ContinuousClock.now
+        let payload = try JSONEncoder.artel.encode(event("Stop", ["last_assistant_message": "fast"]))
+        #expect(HookSocket.send(payload, to: path))
+        var it = received.stream.makeAsyncIterator()
+        let got = await it.next()
+        let elapsed = ContinuousClock.now - start
+        #expect(got?.lastAssistantMessage == "fast")
+        #expect(elapsed < .seconds(1))
+    }
+}
+
+@Suite struct ShellTests {
+    @Test func capsOutputWithoutDeadlockingChild() throws {
+        let r = try Shell.run("/usr/bin/awk", ["BEGIN { for (i = 0; i < 20000; i++) printf \"0123456789\" }"],
+                              timeout: 10, maxOutputBytes: 1024)
+        #expect(r.ok)
+        #expect(r.stdout.utf8.count == 1024)
+    }
+
+    @Test func escalatesToSigkillWhenChildIgnoresSigterm() throws {
+        let start = ContinuousClock.now
+        let r = try Shell.run("/bin/sh", ["-c", "trap '' TERM; sleep 30"], timeout: 0.15)
+        let elapsed = ContinuousClock.now - start
+        #expect(!r.ok)
+        #expect(elapsed < .seconds(3))
     }
 }
 
@@ -218,10 +405,10 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         let data = try ClaudeCodeAgent.hookSettings(hookBinary: "/Users/me/Library/Application Support/Artel/bin/artel-hook")
         let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
         let hooks = obj["hooks"] as! [String: Any]
-        #expect(hooks["Stop"] != nil && hooks["PermissionRequest"] != nil)
+        #expect(hooks["Stop"] != nil && hooks["PermissionRequest"] != nil && hooks["PermissionDenied"] != nil)
         let cmd = (((hooks["Stop"] as! [[String: Any]])[0]["hooks"] as! [[String: Any]])[0]["command"] as! String)
         #expect(cmd == "'/Users/me/Library/Application Support/Artel/bin/artel-hook'")
-        #expect(obj["permissions"] == nil)  // no aide-mcp tools to pre-approve any more
+        #expect(obj["permissions"] == nil)
     }
 
     @Test func tmuxArgsUseArgvForm() {
@@ -263,7 +450,6 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         defer { try? FileManager.default.removeItem(at: dir) }
         let project = Project(name: "p", path: dir.path)
         #expect(!project.isGitRepository)
-        // A worktree or submodule has a `.git` file instead of a directory.
         try "gitdir: /elsewhere\n".write(to: dir.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
         #expect(project.isGitRepository)
         #expect(!ProjectValidator.issues(at: dir).contains(.notAGitRepository))
@@ -272,15 +458,14 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
     @Test func iconIsOneEmoji() throws {
         #expect(Project.normalizedIcon("🚀") == "🚀")
         #expect(Project.normalizedIcon(" 🚀🐸 ") == "🚀")
-        #expect(Project.normalizedIcon("🇷🇺") == "🇷🇺")            // flag: two scalars, one grapheme
-        #expect(Project.normalizedIcon("👩🏽‍💻") == "👩🏽‍💻")        // skin tone + ZWJ sequence
-        #expect(Project.normalizedIcon("❤️") == "❤️")              // text-style symbol with the emoji selector
+        #expect(Project.normalizedIcon("🇷🇺") == "🇷🇺")
+        #expect(Project.normalizedIcon("👩🏽‍💻") == "👩🏽‍💻")
+        #expect(Project.normalizedIcon("❤️") == "❤️")
         #expect(Project.normalizedIcon("A") == nil)
         #expect(Project.normalizedIcon("7") == nil)
         #expect(Project.normalizedIcon("#") == nil)
         #expect(Project.normalizedIcon("") == nil)
         #expect(Project.normalizedIcon(nil) == nil)
-        // Stored in state.json; an old state without the key decodes to no icon.
         var project = Project(name: "p", path: "/tmp/p")
         project.icon = "🐸"
         let decoded = try JSONDecoder().decode(Project.self, from: JSONEncoder().encode(project))
@@ -290,70 +475,20 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
     }
 }
 
-@Suite struct GridLayoutTests {
-    @Test func fillsWhenFew() {
-        let one = GridLayout.compute(count: 1, width: 1600, height: 900)
-        #expect(one.rows == 1 && one.columns == 1 && one.cardWidth == 1600)
-        let four = GridLayout.compute(count: 4, width: 1600, height: 900)
-        #expect(four.rows == 2 && four.columns == 2)
-        #expect(GridLayout.compute(count: 3, width: 1600, height: 900).rows == 1)
-        let narrow = GridLayout.compute(count: 3, width: 1000, height: 900)
-        #expect(narrow.rows == 2 && narrow.columns == 2)
-    }
-
-    @Test func scrollsWhenMany() {
-        let ten = GridLayout.compute(count: 10, width: 1600, height: 900)
-        #expect(ten.columns == 3 && ten.rows == 4)
-        #expect(ten.cardWidth >= GridLayout.minCardWidth)
-        #expect(ten.cardHeight == (900 - GridLayout.spacing) / 2)
-        #expect(ten.rowsOf(Array(0..<5)) == [[0, 1, 2], [3, 4]])
-        let tiny = GridLayout.compute(count: 6, width: 400, height: 300)
-        #expect(tiny.columns == 1 && tiny.cardWidth == 400 && tiny.cardHeight == GridLayout.minCardHeight)
-    }
-
-    @Test func widerCardPushesFollowingSessionsWithoutChangingTheirOrder() {
-        let layout = GridLayout.compute(spans: [GridSpan(columns: 2), GridSpan(), GridSpan()],
-                                        width: 1600, height: 900)
-        #expect(layout.columns == 3)
-        #expect(layout.rows == 2)
-        #expect(layout.placements.map(\.index) == [0, 1, 2])
-        #expect(layout.placements[0].row == 0 && layout.placements[0].column == 0)
-        #expect(layout.placements[0].span.columns == 2)
-        #expect(layout.placements[1].row == 0 && layout.placements[1].column == 2)
-        #expect(layout.placements[2].row == 1 && layout.placements[2].column == 0)
-        #expect(layout.width(for: layout.placements[0]) == 2 * layout.cardWidth + GridLayout.spacing)
-    }
-
-    @Test func tallerCardOccupiesCellsInFollowingRows() {
-        let layout = GridLayout.compute(spans: [GridSpan(rows: 2), GridSpan(), GridSpan(), GridSpan()],
-                                        width: 1600, height: 900)
-        #expect(layout.columns == 2)
-        #expect(layout.rows == 3)
-        #expect(layout.placements.map { [$0.row, $0.column] } == [[0, 0], [0, 1], [1, 1], [2, 0]])
-        #expect(layout.height(for: layout.placements[0]) == 900)
-        #expect(layout.contentHeight == 3 * layout.cardHeight + 2 * GridLayout.spacing)
-    }
-
-    @Test func clampsSpansToGridAndMinimumSize() {
-        let layout = GridLayout.compute(spans: [GridSpan(columns: 10, rows: 0), GridSpan(columns: -2)],
-                                        width: 1000, height: 900)
-        #expect(layout.columns == 2)
-        #expect(layout.placements[0].span == GridSpan(columns: 2, rows: 1))
-        #expect(layout.placements[1].span == GridSpan())
-        #expect(layout.placements[1].row == 1)
-    }
-
-    @Test func sessionSpansPersistAndDefaultToOneCell() throws {
-        let record = SessionRecord(name: "Test", projectID: UUID(), cwd: "/tmp", model: nil,
-                                   permissionMode: "auto", columnSpan: 2, rowSpan: 3)
+@Suite struct PersistedStateTests {
+    @Test func sessionKindPersistsAndDefaultsToAgent() throws {
+        let record = SessionRecord(name: "Terminal 1", projectID: UUID(), cwd: "/tmp", model: nil,
+                                   permissionMode: "auto", kind: .terminal)
         var state = AppState()
         state.sessions = [record]
+        state.tabs[0].layout = .split(.horizontal, ratio: 0.3, .pane("a"), .pane(record.id))
         let decoded = try JSONDecoder.artel.decode(AppState.self, from: JSONEncoder.artel.encode(state))
-        #expect(decoded.sessions[0].columnSpan == 2)
-        #expect(decoded.sessions[0].rowSpan == 3)
+        #expect(decoded.sessions[0].isTerminal)
+        #expect(decoded.tabs[0].layout == state.tabs[0].layout)
 
-        let legacy = try JSONDecoder.artel.decode(SessionRecord.self, from: Data(#"{"id":"s","name":"Test","projectID":"\#(record.projectID.uuidString)","cwd":"/tmp","permissionMode":"auto"}"#.utf8))
-        #expect(legacy.columnSpan == 1 && legacy.rowSpan == 1)
+        let legacy = try JSONDecoder.artel.decode(AppState.self, from: Data(#"{"tabs":[{"id":"\#(UUID().uuidString)","title":"Sessions"}],"sessions":[{"id":"s","name":"Test","projectID":"\#(record.projectID.uuidString)","cwd":"/tmp","permissionMode":"auto","columnSpan":2,"rowSpan":1}]}"#.utf8))
+        #expect(legacy.sessions[0].kind == .agent)
+        #expect(legacy.tabs[0].layout == nil)
     }
 
     @Test func noTaskArchiveSwitchPersistsAndDefaultsOn() throws {
@@ -374,7 +509,6 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
 
     @Test func persistedStateToleratesMissingKeys() throws {
         let state = try JSONDecoder.artel.decode(AppState.self, from: Data(#"{"settings":{"waitingFirst":true}}"#.utf8))
-        #expect(state.settings.waitingFirst)
         #expect(state.settings.notifications.enabled)
         #expect(state.tabs.count == 1)
         #expect(state.lastSessionSettings == nil)
@@ -387,5 +521,21 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         state.lastSessionSettings = settings
         let decoded = try JSONDecoder.artel.decode(AppState.self, from: JSONEncoder.artel.encode(state))
         #expect(decoded.lastSessionSettings == settings)
+    }
+
+    @Test func lastTerminalSettingsRoundTrip() throws {
+        var state = AppState()
+        state.lastSessionSettings = .terminal(projectID: UUID())
+        let decoded = try JSONDecoder.artel.decode(AppState.self, from: JSONEncoder.artel.encode(state))
+        #expect(decoded.lastSessionSettings == state.lastSessionSettings)
+        #expect(decoded.lastSessionSettings?.isTerminal == true)
+    }
+
+    @Test func lastSessionSettingsWithoutKindAreAgent() throws {
+        let id = UUID()
+        let json = #"{"lastSessionSettings":{"projectID":"\#(id.uuidString)","agentID":"claude","permissionMode":"auto"}}"#
+        let state = try JSONDecoder.artel.decode(AppState.self, from: Data(json.utf8))
+        #expect(state.lastSessionSettings?.kind == .agent)
+        #expect(state.lastSessionSettings?.projectID == id)
     }
 }

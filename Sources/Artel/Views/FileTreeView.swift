@@ -3,7 +3,6 @@ import AppKit
 import Quartz
 import SwiftUI
 
-/// Project docs looked up by path, and how many docs each folder holds (computed once per reload).
 struct DocIndex {
     var byPath: [String: ProjectDoc] = [:]
     var counts: [String: Int] = [:]
@@ -16,7 +15,6 @@ struct DocIndex {
     }
 }
 
-/// The project's file system as an outline. Project docs (CLAUDE.md, specs, context files) are marked in place.
 struct FileTreeView: View {
     let nodes: [FileNode]
     let docs: DocIndex
@@ -116,9 +114,6 @@ private struct FileRow: View {
     }
 }
 
-/// Read-only preview of any file (source code, images, PDF…) via Quick Look.
-/// One view is reused across files (only `previewItem` changes): calling `close()` while SwiftUI tears
-/// the view down trips a Quick Look assertion.
 struct QuickLookPreview: NSViewRepresentable {
     let url: URL
 
@@ -134,11 +129,11 @@ struct QuickLookPreview: NSViewRepresentable {
     }
 }
 
-/// A non-markdown project file: header with actions, Quick Look preview below.
 struct FilePreviewPane: View {
     @Environment(AppModel.self) private var model
     let project: Project
     let path: String
+    @State private var fileExists = true
 
     var body: some View {
         let url = ProjectDocs.url(path, root: project.url)
@@ -159,11 +154,22 @@ struct FilePreviewPane: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             Divider()
-            if let url, FileManager.default.fileExists(atPath: url.path) {
+            if let url, fileExists {
                 QuickLookPreview(url: url)
             } else {
                 Text("The file doesn't exist").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+        .task(id: url) {
+            guard let url else {
+                fileExists = false
+                return
+            }
+            let exists = await Task.detached(priority: .userInitiated) {
+                FileManager.default.fileExists(atPath: url.path)
+            }.value
+            guard !Task.isCancelled else { return }
+            fileExists = exists
         }
     }
 }

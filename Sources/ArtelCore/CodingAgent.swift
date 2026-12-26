@@ -1,7 +1,6 @@
 import Foundation
 
 public struct AgentModel: Identifiable, Hashable, Sendable {
-    /// Value passed to the CLI; nil = the agent's own default.
     public var id: String?
     public var title: String
     public init(id: String?, title: String) {
@@ -10,22 +9,26 @@ public struct AgentModel: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Everything needed to start (or resume) an agent process.
+public enum PromptDelivery: String, Codable, Equatable, Hashable, Sendable {
+    case argv
+    case paste
+}
+
 public struct LaunchSpec: Equatable, Sendable {
     public var executable: String
     public var name: String
     public var model: String?
     public var permissionMode: String
     public var settingsFile: String
-    /// Start a new conversation with this id, or resume it.
     public var conversationID: String
     public var resume: Bool
     public var initialPrompt: String?
-    /// Extra directories the agent may access (task folder outside the worktree).
     public var addDirs: [String]
+    public var cwd: String
 
     public init(executable: String, name: String, model: String?, permissionMode: String, settingsFile: String,
-                conversationID: String, resume: Bool, initialPrompt: String? = nil, addDirs: [String] = []) {
+                conversationID: String, resume: Bool, initialPrompt: String? = nil, addDirs: [String] = [],
+                cwd: String = "") {
         self.addDirs = addDirs
         self.executable = executable
         self.name = name
@@ -35,24 +38,46 @@ public struct LaunchSpec: Equatable, Sendable {
         self.conversationID = conversationID
         self.resume = resume
         self.initialPrompt = initialPrompt
+        self.cwd = cwd
     }
 }
 
-/// A terminal coding agent. Ships Claude Code and Kimi Code; others plug in here.
 public protocol CodingAgent: Sendable {
     static var id: String { get }
+    var agentID: String { get }
+    var baseAgentID: String? { get }
     var displayName: String { get }
     var executableName: String { get }
     var models: [AgentModel] { get }
     var permissionModes: [String] { get }
+    var supportsHooks: Bool { get }
+    var promptDelivery: PromptDelivery { get }
+    var isCustom: Bool { get }
+    var iconSymbol: String? { get }
+    var extraEnvironment: [String: String] { get }
+    var defaultModelID: String? { get }
+    var defaultPermissionMode: String? { get }
     func command(for spec: LaunchSpec) -> [String]
-    /// Whether a conversation can be resumed (it has a transcript on disk).
+    func effectiveInitialPrompt(_ prompt: String?) -> String?
     func canResume(conversationID: String, transcriptPath: String?, cwd: String) -> Bool
 }
 
 public extension CodingAgent {
-    /// Instance access to the static id (handy for `any CodingAgent` existentials).
     var agentID: String { Self.id }
+    var baseAgentID: String? { nil }
+    var supportsHooks: Bool { true }
+    var promptDelivery: PromptDelivery { .argv }
+    var isCustom: Bool { false }
+    var iconSymbol: String? { nil }
+    var extraEnvironment: [String: String] { [:] }
+    var defaultModelID: String? { nil }
+    var defaultPermissionMode: String? { nil }
+
+    func effectiveInitialPrompt(_ prompt: String?) -> String? { prompt }
+
+    func permissionMode(for preference: String) -> String {
+        permissionModes.contains(preference) ? preference : (permissionModes.first ?? "auto")
+    }
 }
 
 public struct ClaudeCodeAgent: CodingAgent {
@@ -73,7 +98,6 @@ public struct ClaudeCodeAgent: CodingAgent {
         var cmd = [spec.executable, "--settings", spec.settingsFile, "--permission-mode", spec.permissionMode,
                    "--name", spec.name]
         if let model = spec.model, !model.isEmpty { cmd += ["--model", model] }
-        // Variadic flags: keep them before other options so they never swallow the prompt.
         for dir in spec.addDirs { cmd += ["--add-dir", dir] }
         cmd += spec.resume ? ["--resume", spec.conversationID] : ["--session-id", spec.conversationID]
         if let prompt = spec.initialPrompt, !prompt.isEmpty, !spec.resume { cmd.append(prompt) }
@@ -86,7 +110,6 @@ public struct ClaudeCodeAgent: CodingAgent {
         return fm.fileExists(atPath: Self.transcriptURL(conversationID: conversationID, cwd: cwd).path)
     }
 
-    /// `~/.claude/projects/<cwd with / and . replaced by ->/<id>.jsonl`
     public static func transcriptURL(conversationID: String, cwd: String) -> URL {
         let env = ProcessInfo.processInfo.environment
         let configDir = env["CLAUDE_CONFIG_DIR"].map { URL(fileURLWithPath: $0) }
@@ -95,12 +118,11 @@ public struct ClaudeCodeAgent: CodingAgent {
         return configDir.appendingPathComponent("projects/\(encoded)/\(conversationID).jsonl")
     }
 
-    /// Settings passed via `--settings`: Artel's hooks only. They merge with the user's own settings.
     public static func hookSettings(hookBinary: String) throws -> Data {
         let command = "'\(hookBinary.replacingOccurrences(of: "'", with: "'\\''"))'"
         let handler: [[String: Any]] = [["hooks": [["type": "command", "command": command, "timeout": 5]]]]
         let events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure",
-                      "PermissionRequest", "Notification", "Stop", "StopFailure", "SessionEnd"]
+                      "PermissionRequest", "PermissionDenied", "Notification", "Stop", "StopFailure", "SessionEnd"]
         var hooks: [String: Any] = [:]
         for e in events { hooks[e] = handler }
         let settings: [String: Any] = ["hooks": hooks]
@@ -108,12 +130,6 @@ public struct ClaudeCodeAgent: CodingAgent {
     }
 }
 
-/// Kimi Code CLI (`kimi`).
-///
-/// Integration differs from Claude Code: there is no `--settings` — hooks are read from
-/// `~/.kimi-code/config.toml` (a block Artel maintains itself). A new session id is assigned by kimi
-/// itself; Artel learns it from the SessionStart hook. An initial prompt is not passed in argv
-/// (interactive kimi doesn't accept one): Artel pastes it into the TUI once the session is ready.
 public struct KimiCodeAgent: CodingAgent {
     public static let id = "kimi"
     public let displayName = "Kimi Code"
@@ -127,8 +143,8 @@ public struct KimiCodeAgent: CodingAgent {
         AgentModel(id: "kimi-code/k3.1-pro", title: "K3.1 Pro"),
         AgentModel(id: "kimi-code/k3.1-pro-highspeed", title: "K3.1 Pro (highspeed)"),
     ]
-    /// `auto` → Never Ask, `yolo` → Ask When Needed, `plan` → Plan mode; anything else = ask by default.
     public let permissionModes = ["auto", "yolo", "plan"]
+    public var promptDelivery: PromptDelivery { .paste }
 
     public init() {}
 
@@ -141,9 +157,7 @@ public struct KimiCodeAgent: CodingAgent {
         default: break
         }
         if let model = spec.model, !model.isEmpty { cmd += ["--model", model] }
-        // Variadic flags before other options so they never swallow anything.
         for dir in spec.addDirs { cmd += ["--add-dir", dir] }
-        // Resume by the id learned from the SessionStart hook; a fresh session gets no id flag.
         if spec.resume { cmd += ["--session", spec.conversationID] }
         return cmd
     }
@@ -152,7 +166,6 @@ public struct KimiCodeAgent: CodingAgent {
         Self.hasSession(conversationID, indexURL: Self.sessionIndexURL())
     }
 
-    /// kimi keeps its session list in `session_index.jsonl` (one `{"sessionId": …}` object per line).
     public static func hasSession(_ conversationID: String, indexURL: URL?) -> Bool {
         guard let indexURL, !conversationID.isEmpty,
               let text = try? String(contentsOf: indexURL, encoding: .utf8) else { return false }
@@ -165,8 +178,6 @@ public struct KimiCodeAgent: CodingAgent {
         return false
     }
 
-    // MARK: - kimi home & config.toml
-
     public static func home() -> URL {
         if let override = ProcessInfo.processInfo.environment["KIMI_CODE_HOME"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
@@ -177,22 +188,16 @@ public struct KimiCodeAgent: CodingAgent {
     public static func configURL() -> URL { home().appendingPathComponent("config.toml") }
     public static func sessionIndexURL() -> URL { home().appendingPathComponent("session_index.jsonl") }
 
-    // MARK: - Managed config block (hooks)
-
     static let configBegin = "# >>> artel"
     static let configEnd = "# <<< artel"
 
-    /// Hook events Artel subscribes to in kimi. `Notification` is background-task noise for kimi
-    /// (unlike Claude's operator notifications) and is ignored by the status state machine.
     static let hookEvents = ["SessionStart", "TurnStarted", "UserPromptSubmit", "PreToolUse", "PostToolUse",
                              "PostToolUseFailure", "PermissionRequest", "Notification", "Stop", "StopFailure",
                              "Interrupt", "SessionEnd"]
 
     public static func configBlock(hookBinary: String) -> String {
-        let command = tomlString("'\(hookBinary.replacingOccurrences(of: "'", with: "'\\''"))'")
-        var lines = [configBegin,
-                     "# Managed by Artel: session status hooks.",
-                     "# Change it only through Artel; the whole block may be removed."]
+        let command = tomlHookCommand(hookBinary)
+        var lines = [configBegin]
         for event in hookEvents {
             lines += ["", "[[hooks]]", "event = \"\(event)\"", "command = \(command)", "timeout = 5"]
         }
@@ -200,11 +205,10 @@ public struct KimiCodeAgent: CodingAgent {
         return lines.joined(separator: "\n")
     }
 
-    /// Inserts or updates Artel's block in kimi's `config.toml` (atomic write).
     public static func installConfig(hookBinary: String, to url: URL = configURL()) throws {
-        var existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        let block = configBlock(hookBinary: hookBinary) + "\n"
-        // A block written by Aide (the old name) is replaced in place, or dropped next to a current one.
+        let original = try? String(contentsOf: url, encoding: .utf8)
+        var existing = original ?? ""
+        let block = configBlock(hookBinary: hookBinary)
         if let legacy = managedBlockRange(in: existing, begin: LegacyAide.kimiConfigBegin, end: LegacyAide.kimiConfigEnd) {
             if managedBlockRange(in: existing) == nil {
                 existing.replaceSubrange(legacy, with: configBegin + configEnd)
@@ -214,12 +218,14 @@ public struct KimiCodeAgent: CodingAgent {
         }
         let result: String
         if let range = managedBlockRange(in: existing) {
-            result = existing.replacingCharacters(in: range, with: block)
+            let replaced = existing.replacingCharacters(in: range, with: block)
+            result = replaced.hasSuffix("\n") ? replaced : replaced + "\n"
         } else {
             var base = existing
             while base.hasSuffix("\n") { base.removeLast() }
-            result = base.isEmpty ? block : base + "\n\n" + block
+            result = base.isEmpty ? block + "\n" : base + "\n\n" + block + "\n"
         }
+        if let original, result == original { return }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
         try result.write(to: tmp, atomically: true, encoding: .utf8)
@@ -232,24 +238,37 @@ public struct KimiCodeAgent: CodingAgent {
               begin.lowerBound <= end.lowerBound else { return nil }
         return begin.lowerBound..<end.upperBound
     }
-
-    static func tomlString(_ s: String) -> String {
-        var out = "\""
-        for ch in s {
-            if ch == "\\" { out += "\\\\" }
-            else if ch == "\"" { out += "\\\"" }
-            else { out.append(ch) }
-        }
-        return out + "\""
-    }
 }
 
-/// Available agents and lookup by id (tolerant of unknown ids from old state files and task.md).
+func tomlHookCommand(_ binary: String) -> String {
+    let s = "'\(binary.replacingOccurrences(of: "'", with: "'\\''"))'"
+    var out = "\""
+    for ch in s {
+        if ch == "\\" { out += "\\\\" }
+        else if ch == "\"" { out += "\\\"" }
+        else if ch == "\n" { out += "\\n" }
+        else if ch == "\r" { out += "\\r" }
+        else { out.append(ch) }
+    }
+    return out + "\""
+}
+
 public enum CodingAgents {
-    public static let all: [any CodingAgent] = [ClaudeCodeAgent(), KimiCodeAgent()]
+    public static let all: [any CodingAgent] = [ClaudeCodeAgent(), KimiCodeAgent(), CodexAgent()]
+    public static let builtInIDs: Set<String> = Set(all.map(\.agentID))
 
     public static func agent(forID id: String?) -> any CodingAgent {
         let wanted = id ?? ClaudeCodeAgent.id
         return all.first { $0.agentID == wanted } ?? ClaudeCodeAgent()
+    }
+
+    public static func find(id: String?, custom: [CustomAgent]) -> (any CodingAgent)? {
+        guard let wanted = id, !wanted.isEmpty else { return all.first }
+        if let builtIn = all.first(where: { $0.agentID == wanted }) { return builtIn }
+        return custom.first { $0.agentID == wanted }
+    }
+
+    public static func agent(forID id: String?, custom: [CustomAgent]) -> any CodingAgent {
+        find(id: id, custom: custom) ?? ClaudeCodeAgent()
     }
 }
