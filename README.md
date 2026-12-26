@@ -56,6 +56,16 @@ Select a passage and ask an agent to update it. Adel includes the file path and 
 </td>
 <td><img src="docs/assets/docs.png" width="100%" alt="A Markdown page with a Mermaid diagram alongside AGENTS.md and CLAUDE.md in the project sidebar."></td>
 </tr>
+<tr>
+<td valign="middle">
+
+### Subscription limits
+
+Click the usage meters in the Workspace sidebar or status bar to see when Claude, Kimi, and Codex limits reset.
+
+</td>
+<td align="center"><a href="docs/assets/limits.png"><img src="docs/assets/limits.png" width="320" alt="AI Limits shows five-hour and weekly usage with reset times. Codex has used 78% of its five-hour limit."></a></td>
+</tr>
 </table>
 
 ## Get started
