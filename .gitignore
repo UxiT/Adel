@@ -9,6 +9,7 @@ DerivedData/
 
 /.aide/
 /.artel/
+/.idea/
 
 CLAUDE.local.md
 .claude/settings.local.json
