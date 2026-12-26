@@ -10,12 +10,14 @@ struct LinkCompletionSource {
 
 struct MarkdownTextEditor: NSViewRepresentable {
     @Binding var text: String
+    var onContentHeightChange: ((CGFloat) -> Void)?
     var documentID: String = ""
     var insertion: Binding<String?> = .constant(nil)
     var referencesForDrop: (([URL]) -> [String])?
     var pasteImage: ((Data) -> String?)?
     var completion: LinkCompletionSource?
     var onExit: (() -> Void)?
+    var onSubmit: (() -> Void)?
     var onSelection: ((NSRange) -> Void)?
     var font: FontChoice = AppFonts.shared.settings.editor
     var codeFont: FontChoice = AppFonts.shared.settings.code
@@ -24,7 +26,14 @@ struct MarkdownTextEditor: NSViewRepresentable {
         var referencesForDrop: (([URL]) -> [String])?
         var pasteImage: ((Data) -> String?)?
         var onExit: (() -> Void)?
+        var onSubmit: (() -> Void)?
         let completionPopup = CompletionPopup()
+
+        var contentHeight: CGFloat {
+            guard let layout = layoutManager, let container = textContainer else { return bounds.height }
+            let bottom = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+            return ceil(bottom + textContainerInset.height * 2)
+        }
 
         override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
             super.readablePasteboardTypes + [.fileURL, .URL]
@@ -102,8 +111,8 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if let onExit, flags == .command, event.keyCode == 36 || event.keyCode == 76, window?.firstResponder === self {
-                onExit()
+            if let submit = onSubmit ?? onExit, flags == .command, event.keyCode == 36 || event.keyCode == 76, window?.firstResponder === self {
+                submit()
                 return true
             }
             return super.performKeyEquivalent(with: event)
@@ -226,6 +235,12 @@ struct MarkdownTextEditor: NSViewRepresentable {
             }
             if parent.text != s { parent.text = s }
             updateCompletions(tv)
+            if let report = parent.onContentHeightChange {
+                DispatchQueue.main.async { [weak tv] in
+                    guard let tv else { return }
+                    report(tv.contentHeight)
+                }
+            }
         }
 
         private func highlightAfterEdit(_ tv: EditorView, text: String) {
@@ -408,6 +423,7 @@ struct MarkdownTextEditor: NSViewRepresentable {
         tv.referencesForDrop = referencesForDrop
         tv.pasteImage = pasteImage
         tv.onExit = onExit
+        tv.onSubmit = onSubmit
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {

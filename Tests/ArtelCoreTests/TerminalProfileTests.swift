@@ -157,7 +157,7 @@ import Testing
         #expect(client["TERMINFO"] == directory.path)
         #expect(client["COLORTERM"] == "truecolor")
         #expect(client["PATH"] == login["PATH"])
-        #expect(tmux.attachArgs("preview").suffix(5) == ["-T", "RGB,extkeys,clipboard", "attach-session", "-t", "=preview"])
+        #expect(tmux.attachArgs("preview").suffix(5) == ["-T", "RGB,extkeys,clipboard,hyperlinks", "attach-session", "-t", "=preview"])
         #expect(tmux.environment == login)
 
         let fallback = tmux.attachEnvironment(ghosttyTerminfo: nil)
@@ -190,10 +190,22 @@ import Testing
 
         let output = dir.appendingPathComponent("prompt")
         for _ in 0..<100 {
-            if FileManager.default.fileExists(atPath: output.path) { break }
+            if (try? String(contentsOf: output, encoding: .utf8)) == prompt { break }
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(try String(contentsOf: output, encoding: .utf8) == prompt)
+    }
+
+    @Test func terminalClickFindsOnlyThePathUnderThePointer() {
+        let viewport = "\nSee README.md and \"Long File Name.txt\"\nFolder/main.swift:8:2, other.md"
+        #expect(TerminalLinkResolver.path(in: viewport, row: 0, column: 8) == nil)
+        #expect(TerminalLinkResolver.path(in: viewport, row: 1, column: 4) == "README.md")
+        #expect(TerminalLinkResolver.path(in: viewport, row: 1, column: 14) == nil)
+        #expect(TerminalLinkResolver.path(in: viewport, row: 1, column: 24) == "Long File Name.txt")
+        #expect(TerminalLinkResolver.path(in: viewport, row: 2, column: 19) == "Folder/main.swift:8:2")
+        #expect(TerminalLinkResolver.path(in: viewport, row: 2, column: 25) == "other.md")
+        #expect(TerminalLinkResolver.path(in: viewport, row: 2, column: 40) == nil)
+        #expect(TerminalLinkResolver.path(in: viewport, row: 3, column: 0) == nil)
     }
 
     @Test func terminalLinkResolverHandlesFilesLinesAndRejectsWebURLs() throws {
@@ -231,6 +243,18 @@ import Testing
 
         let fileURL = TerminalLinkResolver.resolve(rootFile.absoluteString, cwd: "/tmp")
         #expect(fileURL?.url == rootFile.standardizedFileURL)
+
+        let fragment = TerminalLinkResolver.resolve(rootFile.absoluteString + "#L17", cwd: "/tmp") {
+            Issue.record("An absolute path should skip the pane lookup")
+            return nil
+        }
+        #expect(fragment == ResolvedTerminalFile(url: rootFile.standardizedFileURL, line: 17))
+
+        let changedDirectory = TerminalLinkResolver.resolve("main.swift:7:2:", cwd: root.path) { sub.path }
+        #expect(changedDirectory == ResolvedTerminalFile(url: subFile.standardizedFileURL, line: 7))
+        let duplicate = sub.appendingPathComponent("README.md")
+        try "local".write(to: duplicate, atomically: true, encoding: .utf8)
+        #expect(TerminalLinkResolver.resolve("README.md", cwd: root.path, currentDirectory: { sub.path })?.url == duplicate.standardizedFileURL)
 
         let dir = TerminalLinkResolver.resolve("sub", cwd: root.path)
         #expect(dir?.url == sub.standardizedFileURL)

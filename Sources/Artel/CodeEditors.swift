@@ -149,20 +149,26 @@ extension AppModel {
     func openInEditor(projectID: UUID, root: URL, files: [URL] = []) {
         guard let project = project(projectID) else { return }
         let urls = [root] + files
-        if let path = project.editorPath, FileManager.default.fileExists(atPath: path) {
-            CodeEditors.open(urls, with: URL(fileURLWithPath: path))
-            return
-        }
         let projectURL = project.url
+        let configured = project.editorPath
         Task { @MainActor [weak self] in
+            if let path = configured {
+                let app = await Task.detached(priority: .userInitiated) {
+                    FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path, isDirectory: true) : nil
+                }.value
+                if let app, self?.project(projectID)?.editorPath == configured {
+                    CodeEditors.open(urls, with: app)
+                    return
+                }
+            }
             let installed = await CodeEditors.installedAsync()
             let installedIDs = Set(installed.map(\.bundleID))
             let autoID = await Task.detached(priority: .userInitiated) {
                 JetBrainsIDE.autoChoice(forProjectAt: projectURL, installed: installedIDs)
             }.value
             guard let self, var current = self.project(projectID) else { return }
-            if let path = current.editorPath, FileManager.default.fileExists(atPath: path) {
-                CodeEditors.open(urls, with: URL(fileURLWithPath: path))
+            if current.editorPath != configured {
+                self.openInEditor(projectID: projectID, root: root, files: files)
                 return
             }
             if let autoID, let app = installed.first(where: { $0.bundleID == autoID }) {

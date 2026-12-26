@@ -87,6 +87,7 @@ final class AppModel {
     @ObservationIgnored var lastGitPollAt: Date = .distantPast
 
     private(set) var loginEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    private(set) var loginShell = "/bin/zsh"
     private(set) var claudePath: String?
     private(set) var claudeVersion: String?
     private(set) var kimiPath: String?
@@ -258,8 +259,13 @@ final class AppModel {
         defer { isBootstrapping = false }
         refreshGitRepoFlagsAsync()
         await terminals.loadTerminfo()
-        let env = await Task.detached { Self.sessionEnvironment(ShellEnvironment.loadLoginEnvironment()) }.value
+        let (env, shell) = await Task.detached {
+            let env = Self.sessionEnvironment(ShellEnvironment.loadLoginEnvironment())
+            let shell = env["SHELL"] ?? ""
+            return (env, FileManager.default.isExecutableFile(atPath: shell) ? shell : "/bin/zsh")
+        }.value
         loginEnvironment = env
+        loginShell = shell
         detectTools()
         await reloadCustomAgentsAsync()
         let hasKimi = kimiPath != nil

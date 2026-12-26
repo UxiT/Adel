@@ -138,6 +138,12 @@ public struct Tmux: Sendable {
         return command.isEmpty ? nil : command
     }
 
+    public func currentDirectory(_ name: String) -> String? {
+        guard let r = try? tmux(["display-message", "-p", "-t", "=\(name):", "#{pane_current_path}"]), r.ok else { return nil }
+        let directory = r.stdout.trimmingCharacters(in: .newlines)
+        return directory.hasPrefix("/") ? directory : nil
+    }
+
     public func captureVisiblePane(_ name: String) -> String? {
         guard let r = try? tmux(["capture-pane", "-p", "-t", "=\(name):"]), r.ok else { return nil }
         return r.stdout
@@ -175,7 +181,7 @@ public struct Tmux: Sendable {
     }
 
     public func attachArgs(_ name: String) -> [String] {
-        baseArgs + ["-T", "RGB,extkeys,clipboard", "attach-session", "-t", "=\(name)"]
+        baseArgs + ["-T", "RGB,extkeys,clipboard,hyperlinks", "attach-session", "-t", "=\(name)"]
     }
 
     private static let imagePassthrough = ["set", "-g", "allow-passthrough", "all"]

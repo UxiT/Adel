@@ -122,11 +122,6 @@ extension AppModel {
         replace(current)
     }
 
-    var loginShell: String {
-        let shell = loginEnvironment["SHELL"] ?? ProcessInfo.processInfo.environment["SHELL"] ?? ""
-        return FileManager.default.isExecutableFile(atPath: shell) ? shell : "/bin/zsh"
-    }
-
     static func isShell(_ command: String) -> Bool {
         let name = command.hasPrefix("-") ? String(command.dropFirst()) : command
         return ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "xonsh", "elvish"].contains(name)
@@ -181,12 +176,13 @@ extension AppModel {
     func launchTerminal(_ record: SessionRecord, killExisting: Bool = false) {
         guard let tmux else { return }
         let profile = state.settings.terminalProfile(for: record)
-        let shell = profile.shell(loginShell: loginShell)
+        let loginShell = self.loginShell
         let sessionID = record.id
         let tmuxName = record.tmuxName
         let cwd = record.cwd
         launchingSessions.insert(sessionID)
         tmuxQueue.async { [weak self] in
+            let shell = profile.shell(loginShell: loginShell)
             if killExisting { tmux.kill(tmuxName) }
             let result = Result {
                 try tmux.newSession(
@@ -272,6 +268,6 @@ extension AppModel {
             return
         }
         guard let record = record(sessionID) else { return }
-        openInEditor(projectID: record.projectID, root: URL(fileURLWithPath: record.cwd), files: [file.url])
+        openInEditor(projectID: record.projectID, root: URL(fileURLWithPath: record.cwd, isDirectory: true), files: [file.url])
     }
 }

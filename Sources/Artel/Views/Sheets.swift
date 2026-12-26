@@ -89,189 +89,329 @@ struct NewSessionSheet: View {
     @State private var customModel = ""
     @State private var permissionMode = "auto"
     @State private var prompt = ""
+    @State private var promptHeight: CGFloat = 82
     @State private var archivesNoTask = true
     @State private var splitAxis: SplitAxis?
     @State private var profileID: String?
     @State private var kind: SessionKind = .agent
-    @State private var cachedLoginShell = "/bin/zsh"
+    @State private var resolvedShell: String?
+    @FocusState private var focus: Field?
+    @State private var hoveringLaunch = false
+
+    private enum Field { case name, prompt, customModel }
+
+    init(request: NewSessionRequest) {
+        self.request = request
+        _kind = State(initialValue: request.kind)
+    }
 
     private var isTerminal: Bool { kind == .terminal }
-
     private let customTag = "__custom__"
-    private static let pickerWidth: CGFloat = 190
-
+    private var project: Project? { projectID.flatMap { model.project($0) } }
     private var agent: any CodingAgent { model.agent(forID: agentID, projectID: projectID) }
+    private var canStart: Bool {
+        project != nil && (isTerminal || model_ != customTag || !customModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(isTerminal ? "New Terminal" : "New Session").font(.headline)
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Text(isTerminal ? "New Terminal" : "New Session").font(.system(size: 15, weight: .semibold))
                 Spacer()
-                Picker("Kind", selection: $kind) {
-                    Label("Agent Session", systemImage: "asterisk").tag(SessionKind.agent)
-                    Label("Terminal", systemImage: "apple.terminal").tag(SessionKind.terminal)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
-                .help("An agent session, or a login shell in the project folder")
+                modeButton(.agent, "Agent", "asterisk")
+                modeButton(.terminal, "Terminal", "apple.terminal")
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 16)
-            .padding(.bottom, 14)
-
-            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 10) {
-                GridRow {
-                    fieldLabel("Project")
-                    Picker("Project", selection: $projectID) {
-                        ForEach(model.state.projects) { p in
-                            Label { Text(p.name) } icon: { Image(nsImage: ProjectPalette.menuImage(for: p)) }
-                                .tag(Optional(p.id))
-                        }
-                    }
-                    .labelsHidden()
-                    .buttonSizing(.flexible)
-                    .frame(width: Self.pickerWidth)
-                    fieldLabel("Name").padding(.leading, 14)
-                    TextField("Name", text: $name, prompt: Text(isTerminal ? "Terminal name" : "Session name"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                }
+            .padding(.horizontal, 18)
+            .frame(height: 54)
+            Divider()
+            VStack(spacing: 10) {
+                contextRow
                 if isTerminal {
-                    let profiles = model.state.settings.terminalProfiles
-                    let profile = profiles.resolve(profileID)
-                    GridRow {
-                        fieldLabel("Profile")
-                        Picker("Profile", selection: Binding(get: { profile.id }, set: { profileID = $0 })) {
-                            ForEach(profiles.items) { item in Text(item.name).tag(item.id) }
-                        }
-                        .labelsHidden()
-                        .buttonSizing(.flexible)
-                        .frame(width: Self.pickerWidth)
-                        fieldLabel("Shell").padding(.leading, 14)
-                        Text(profile.shell(loginShell: cachedLoginShell))
-                            .font(.callout.monospaced()).foregroundStyle(.secondary)
-                            .lineLimit(1).truncationMode(.middle)
-                    }
+                    profileRow
                 } else {
-                    agentRows
+                    composer
                 }
-                if model.layout(ofTab: model.selectedTabID) != nil {
-                    GridRow {
-                        fieldLabel("Split")
-                        Picker("Split", selection: $splitAxis) {
-                            Text("Auto").tag(SplitAxis?.none)
-                            Text("Right").tag(SplitAxis?.some(.horizontal))
-                            Text("Below").tag(SplitAxis?.some(.vertical))
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: Self.pickerWidth)
-                        .help("Where the new pane goes: next to the focused pane (Auto splits its longer side)")
-                    }
-                }
+                actions.padding(.top, 5)
             }
-            .padding(.horizontal, 20)
-            .onChange(of: agentID) { _, _ in applyAgentDefaults() }
-            .onChange(of: kind) { old, _ in applyKindDefaults(old) }
-
-            if !isTerminal {
-                HStack(spacing: 4) {
-                    Text("First prompt:")
-                    Text("optional, sent as the first message").foregroundStyle(.secondary)
-                }
-                .font(.callout)
-                .padding(.horizontal, 20)
-                .padding(.top, 18)
-                .padding(.bottom, 6)
-                MarkdownEditor(text: $prompt)
-                    .frame(minHeight: 140)
-                    .padding(.horizontal, 20)
-            }
-
-            Divider().padding(.top, 16)
-            HStack(spacing: 8) {
-                Text(projectPath).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                    .help(isTerminal ? "The terminal opens in this folder" : "The session starts in this folder")
-                Spacer(minLength: 12)
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(isTerminal ? "Open" : "Launch") { start() }
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(projectID == nil || (!isTerminal && model_ == customTag
-                        && customModel.trimmingCharacters(in: .whitespaces).isEmpty))
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 17)
         }
-        .controlSize(.regular)
-        .frame(width: 640)
+        .font(.system(size: 13))
+        .frame(width: 624)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(ArtelTheme.paneHeader)
         .onAppear {
-            cachedLoginShell = model.loginShell
             projectID = request.projectID ?? model.state.projects.first?.id
-            kind = request.kind
             agentID = request.agentID ?? model.suggestedAgentID
             archivesNoTask = model.state.settings.archiveNoTaskSessions
             splitAxis = request.placement.axis
             applyProjectDefaults()
+            focus = isTerminal ? .name : .prompt
         }
-        .onChange(of: projectID) { _, _ in applyProjectDefaults() }
+        .onChange(of: projectID) { old, _ in applyProjectDefaults(previous: old.flatMap { model.project($0) }) }
+        .onChange(of: agentID) { _, _ in applyAgentDefaults() }
+        .onChange(of: kind) { old, _ in
+            applyKindDefaults(old)
+            focus = isTerminal ? .name : .prompt
+        }
     }
 
-    @ViewBuilder private var agentRows: some View {
-        GridRow {
-            fieldLabel("Agent")
-            Picker("Agent", selection: $agentID) {
-                ForEach(model.enabledAgents(for: projectID), id: \.agentID) { agent in
-                    Text(agent.displayName).tag(agent.agentID)
+    private func modeButton(_ mode: SessionKind, _ title: String, _ symbol: String) -> some View {
+        Button { kind = mode } label: {
+            Label(title, systemImage: symbol)
+                .fontWeight(kind == mode ? .semibold : .medium)
+                .foregroundStyle(kind == mode ? Color.primary : ArtelTheme.workspaceMuted)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(kind == mode ? ArtelTheme.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(kind == mode ? .isSelected : [])
+    }
+
+    private var workingDirectory: String {
+        if isTerminal, let target = request.placement.target, let anchor = model.record(target),
+           anchor.projectID == projectID { return anchor.cwd }
+        return project?.path ?? ""
+    }
+
+    private var contextRow: some View {
+        HStack(spacing: 10) {
+            Menu {
+                Picker("Project", selection: $projectID) {
+                    ForEach(model.state.projects) { p in
+                        Label { Text(p.name) } icon: { Image(nsImage: ProjectPalette.menuImage(for: p)) }
+                            .tag(Optional(p.id))
+                    }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                HStack(spacing: 7) {
+                    ProjectBadge(project: project, size: 17)
+                    Text(project?.name ?? "Project").fontWeight(.semibold).lineLimit(1)
+                    chevron
+                }
+                .frame(height: 28)
+                .contentShape(Rectangle())
             }
-            .labelsHidden()
-            .buttonSizing(.flexible)
-            .frame(width: Self.pickerWidth)
-            fieldLabel("Model").padding(.leading, 14)
+            .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+            .accessibilityLabel("Project")
+            .accessibilityValue(project?.name ?? "")
+            .layoutPriority(1)
+            Button {
+                NSWorkspace.shared.open(URL(fileURLWithPath: workingDirectory, isDirectory: true))
+            } label: {
+                Text((workingDirectory as NSString).abbreviatingWithTildeInPath)
+                    .font(.system(size: 12))
+                    .foregroundStyle(ArtelTheme.workspaceMuted)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            .buttonStyle(.plain)
+            .help("Open in Finder · \(workingDirectory)")
+            Spacer(minLength: 0)
             HStack(spacing: 6) {
-                Picker("Model", selection: $model_) {
+                TextField(isTerminal ? "Terminal name" : "Session name", text: $name)
+                    .textFieldStyle(.plain)
+                    .multilineTextAlignment(.trailing)
+                    .focused($focus, equals: .name)
+                    .onSubmit {
+                        if isTerminal { start() } else { focus = .prompt }
+                    }
+                Button { focus = .name } label: {
+                    Label("Rename", systemImage: "pencil")
+                        .foregroundStyle(ArtelTheme.workspaceMuted)
+                }
+                .buttonStyle(IconButtonStyle(size: 20))
+            }
+            .frame(width: 170)
+        }
+    }
+
+    private var profileRow: some View {
+        let profiles = model.state.settings.terminalProfiles
+        let profile = profiles.resolve(profileID)
+        return HStack(spacing: 10) {
+            Text("Profile")
+            sessionMenu("Terminal profile", value: profile.name, selection: Binding(
+                get: { profile.id }, set: { profileID = $0 }
+            )) {
+                ForEach(profiles.items) { item in Text(item.name).tag(item.id) }
+            }
+            Text(resolvedShell ?? model.loginShell)
+                .font(.system(size: 12, design: .monospaced))
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(ArtelTheme.workspaceMuted)
+        .padding(12)
+        .background(ArtelTheme.surface, in: RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(ArtelTheme.hairline))
+        .task(id: profile.shellPath) {
+            let loginShell = model.loginShell
+            resolvedShell = nil
+            let shell = await Task.detached { profile.shell(loginShell: loginShell) }.value
+            if !Task.isCancelled { resolvedShell = shell }
+        }
+    }
+
+    private var composer: some View {
+        VStack(spacing: 4) {
+            MarkdownTextEditor(text: $prompt, onContentHeightChange: { height in
+                let next = min(260, max(82, height))
+                if promptHeight != next { promptHeight = next }
+            }, onExit: { dismiss() }, onSubmit: start)
+                .frame(height: promptHeight)
+                .focused($focus, equals: .prompt)
+                .accessibilityLabel("First message (optional)")
+                .overlay(alignment: .topLeading) {
+                    if prompt.isEmpty {
+                        Text("First message (optional)")
+                            .font(.system(size: 14))
+                            .foregroundStyle(ArtelTheme.workspaceMuted)
+                            .padding(.leading, 11)
+                            .padding(.top, 6)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.top, 7)
+            HStack(spacing: 5) {
+                sessionMenu("Agent", value: agent.displayName, icon: "chevron.left.forwardslash.chevron.right",
+                            selection: $agentID) {
+                    ForEach(model.enabledAgents(for: projectID), id: \.agentID) { agent in
+                        Text(agent.displayName).tag(agent.agentID)
+                    }
+                }
+                sessionMenu("Model", value: modelTitle, icon: "cube", selection: $model_) {
                     ForEach(agent.models) { m in Text(m.title).tag(m.id) }
                     Divider()
                     Text("Other…").tag(Optional(customTag))
                 }
-                .labelsHidden()
-                .buttonSizing(.flexible)
-                .frame(maxWidth: model_ == customTag ? 110 : .infinity)
-                if model_ == customTag {
-                    TextField("Model ID", text: $customModel, prompt: Text(agent.models.compactMap(\.id).first ?? ""))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
+                Spacer(minLength: 0)
+                sessionMenu("Permissions", value: permissionTitle, icon: "shield", filled: false,
+                            selection: $permissionMode) {
+                    ForEach(agent.permissionModes, id: \.self) { Text($0).tag($0) }
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 9)
+            if model_ == customTag {
+                TextField("Model ID", text: $customModel)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($focus, equals: .customModel)
+                    .padding(.horizontal, 9)
+                    .padding(.top, 3)
+            }
+        }
+        .padding(.bottom, 9)
+        .background(ArtelTheme.surface, in: RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11)
+                .strokeBorder(focus == .prompt ? ArtelTheme.accent.opacity(0.65) : ArtelTheme.hairlineStrong)
+                .allowsHitTesting(false)
+        }
+        .onChange(of: model_) { _, value in
+            if value == customTag { focus = .customModel }
+        }
+    }
+
+    private var modelTitle: String {
+        guard let model_ else { return "Default model" }
+        return agent.models.first { $0.id == model_ }?.title ?? "Other…"
+    }
+
+    private var permissionTitle: String {
+        switch permissionMode {
+        case "auto": "Auto permissions"
+        case "read-only": "Read-only"
+        case "workspace-write": "Workspace write"
+        case "acceptEdits": "Accept edits"
+        case "bypassPermissions": "Bypass permissions"
+        case "dontAsk": "Don’t ask"
+        case "yolo": "YOLO"
+        default: permissionMode
+        }
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.down")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(ArtelTheme.workspaceMuted)
+    }
+
+    private func sessionMenu<Value: Hashable, Items: View>(_ title: String, value: String, icon: String? = nil,
+                                                           filled: Bool = true, selection: Binding<Value>,
+                                                           @ViewBuilder items: () -> Items) -> some View {
+        Menu {
+            Picker(title, selection: selection, content: items).pickerStyle(.inline).labelsHidden()
+        } label: {
+            HStack(spacing: 6) {
+                if let icon { Image(systemName: icon).foregroundStyle(ArtelTheme.workspaceMuted) }
+                Text(value).lineLimit(1).truncationMode(.middle)
+                chevron
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(filled ? Color.primary : ArtelTheme.workspaceSecondary)
+            .padding(.horizontal, filled ? 9 : 3)
+            .frame(height: 26)
+            .background(filled ? ArtelTheme.hover : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+        .help("\(title) · \(value)")
+    }
+
+    private var actions: some View {
+        HStack(spacing: 9) {
+            if model.layout(ofTab: model.selectedTabID) != nil {
+                sessionMenu("Split", value: splitAxis == .horizontal ? "Split right" : splitAxis == .vertical ? "Split below" : "Auto split",
+                            icon: splitAxis == .vertical ? "rectangle.split.1x2" : "rectangle.split.2x1",
+                            filled: false, selection: $splitAxis) {
+                    Text("Auto split").tag(SplitAxis?.none)
+                    Text("Split right").tag(SplitAxis?.some(.horizontal))
+                    Text("Split below").tag(SplitAxis?.some(.vertical))
                 }
             }
-        }
-        GridRow {
-            fieldLabel("Permissions")
-            Picker("Permissions", selection: $permissionMode) {
-                ForEach(agent.permissionModes, id: \.self) { Text($0).tag($0) }
+            if !isTerminal {
+                Toggle("Archive for 7 days", isOn: $archivesNoTask)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.system(size: 12))
+                    .foregroundStyle(ArtelTheme.workspaceSecondary)
+                    .tint(ArtelTheme.workspaceMuted)
+                    .help("Keep a copy of the hook log and transcript in .artel/no-task/ to reopen this session or add it to the board.")
             }
-            .labelsHidden()
-            .buttonSizing(.flexible)
-            .frame(width: Self.pickerWidth)
-            Toggle("Save to the no-task archive", isOn: $archivesNoTask)
-                .toggleStyle(.checkbox)
-                .padding(.leading, 14)
-                .gridCellColumns(2)
-                .help("Copies of the hook log and the agent transcript in .artel/no-task/, so you can review the session later or add it to the board. Kept for 7 days.")
+            Spacer(minLength: 0)
+            Button("Cancel") { dismiss() }
+                .buttonStyle(OutlineButtonStyle())
+                .keyboardShortcut(.cancelAction)
+            Button(action: start) {
+                HStack(spacing: 10) {
+                    Text(isTerminal ? "Open" : "Launch").fontWeight(.semibold)
+                    Text("⌘↩").font(.system(size: 12, weight: .medium)).opacity(0.7).accessibilityHidden(true)
+                }
+                .padding(.horizontal, 13)
+                .frame(height: 29)
+                .foregroundStyle(ArtelTheme.onSolid)
+                .background(ArtelTheme.accent, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!canStart)
+            .opacity(canStart ? (hoveringLaunch ? 0.86 : 1) : 0.4)
+            .onHover { hoveringLaunch = $0 }
         }
-    }
-
-    private func fieldLabel(_ title: String) -> some View {
-        Text("\(title):").gridColumnAlignment(.leading).fixedSize()
-    }
-
-    private var projectPath: String {
-        guard let p = projectID.flatMap({ model.project($0) }) else { return "" }
-        return (p.path as NSString).abbreviatingWithTildeInPath
     }
 
     private func applyAgentDefaults() {
-        let project = projectID.flatMap { model.project($0) }
         permissionMode = agent.permissionMode(for: agent.defaultPermissionMode ?? project?.permissionMode ?? "auto")
         applyPreset(project?.defaultModel(for: agentID) ?? model.defaultModel(for: agentID, projectID: projectID))
     }
@@ -286,9 +426,14 @@ struct NewSessionSheet: View {
         if trimmed.isEmpty || trimmed == defaultName(old, in: p) { name = defaultName(kind, in: p) }
     }
 
-    private func applyProjectDefaults() {
-        guard let p = projectID.flatMap({ model.project($0) }) else { return }
-        name = defaultName(kind, in: p)
+    private func applyProjectDefaults(previous: Project? = nil) {
+        guard let p = project else { return }
+        if name.trimmingCharacters(in: .whitespaces).isEmpty || name == previous.map({ defaultName(kind, in: $0) }) {
+            name = defaultName(kind, in: p)
+        }
+        if !model.enabledAgents(for: p.id).contains(where: { $0.agentID == agentID }) {
+            agentID = model.suggestedAgentID
+        }
         applyAgentDefaults()
     }
 
@@ -302,12 +447,11 @@ struct NewSessionSheet: View {
     }
 
     private func start() {
-        guard let p = projectID.flatMap({ model.project($0) }) else { return }
+        guard canStart, let p = project else { return }
         let chosen = model_ == customTag ? customModel.trimmingCharacters(in: .whitespaces) : model_
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
         if isTerminal {
-            let anchor = request.placement.target.flatMap { model.record($0) }
-            model.startTerminal(project: p, cwd: anchor?.projectID == p.id ? anchor?.cwd : nil,
+            model.startTerminal(project: p, cwd: workingDirectory,
                                 name: trimmedName.isEmpty ? nil : trimmedName, profileID: profileID,
                                 placement: PanePlacement(axis: splitAxis, target: request.placement.target))
             dismiss()

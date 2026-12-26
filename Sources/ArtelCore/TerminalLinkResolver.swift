@@ -15,8 +15,31 @@ public struct ResolvedTerminalFile: Equatable, Sendable {
 public enum TerminalLinkResolver {
     private static let trimCharacters = CharacterSet.whitespacesAndNewlines
         .union(CharacterSet(charactersIn: "\"'`(),;"))
+    private static let token = try! NSRegularExpression(pattern: #""[^"\n]+"|'[^'\n]+'|`[^`\n]+`|[^\s"'`<>()\[\],;]+"#)
 
-    public static func resolve(_ raw: String, cwd: String, projectRoot: String? = nil) -> ResolvedTerminalFile? {
+    public static func path(in viewport: String, row: Int, column: Int) -> String? {
+        guard row >= 0, column >= 0,
+              let line = viewport.split(separator: "\n", omittingEmptySubsequences: false).dropFirst(row).first else { return nil }
+        var cell = 0
+        var offset = 0
+        for character in line {
+            let width = character.unicodeScalars.map { wcwidth(wchar_t($0.value)) }.max() ?? 1
+            cell += max(1, Int(width))
+            if cell > column { break }
+            offset += character.utf16.count
+        }
+        guard cell > column else { return nil }
+        let text = String(line)
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = token.matches(in: text, range: range).first(where: { NSLocationInRange(offset, $0.range) }),
+              let indices = Range(match.range, in: text) else { return nil }
+        let candidate = text[indices].trimmingCharacters(in: trimCharacters)
+        guard candidate.contains("/") || candidate.contains("."), candidate != ".", candidate != ".." else { return nil }
+        return candidate
+    }
+
+    public static func resolve(_ raw: String, cwd: String, projectRoot: String? = nil,
+                               currentDirectory: () -> String? = { nil }) -> ResolvedTerminalFile? {
         var text = raw.trimmingCharacters(in: trimCharacters)
         guard !text.isEmpty else { return nil }
 
@@ -25,11 +48,20 @@ public enum TerminalLinkResolver {
             return nil
         }
 
+        var fragmentLine: Int?
+        if let hash = text.lastIndex(of: "#"), text[hash...].hasPrefix("#L"),
+           let line = Int(text[hash...].dropFirst(2).prefix(while: \.isNumber)), line > 0 {
+            fragmentLine = line
+            text = String(text[..<hash])
+        }
         if lower.hasPrefix("file://") {
             guard let url = URL(string: text), url.isFileURL else { return nil }
             text = url.path
+        } else if text.contains("://") {
+            return nil
         }
 
+        if text.last == ":", text.dropLast().last?.isNumber == true { text.removeLast() }
         let (pathWithoutLocation, line) = splitLocation(text)
         guard !pathWithoutLocation.isEmpty else { return nil }
 
@@ -44,13 +76,10 @@ public enum TerminalLinkResolver {
         if expanded.hasPrefix("/") {
             candidates.append(URL(fileURLWithPath: expanded).standardizedFileURL)
         } else {
-            if !cwd.isEmpty {
-                candidates.append(URL(fileURLWithPath: cwd, isDirectory: true)
-                    .appendingPathComponent(expanded)
-                    .standardizedFileURL)
-            }
-            if let projectRoot, !projectRoot.isEmpty, projectRoot != cwd {
-                candidates.append(URL(fileURLWithPath: projectRoot, isDirectory: true)
+            var seen = Set<String>()
+            for directory in [currentDirectory(), cwd, projectRoot].compactMap({ $0 })
+            where !directory.isEmpty && seen.insert(directory).inserted {
+                candidates.append(URL(fileURLWithPath: directory, isDirectory: true)
                     .appendingPathComponent(expanded)
                     .standardizedFileURL)
             }
@@ -60,7 +89,7 @@ public enum TerminalLinkResolver {
         for url in candidates {
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
-                return ResolvedTerminalFile(url: url, line: line, isDirectory: isDir.boolValue)
+                return ResolvedTerminalFile(url: url, line: line ?? fragmentLine, isDirectory: isDir.boolValue)
             }
         }
         return nil

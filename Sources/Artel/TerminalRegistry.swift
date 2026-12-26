@@ -330,6 +330,8 @@ final class SessionTerminalView: AppTerminalView,
     var onReturnKey: (() -> Void)?
     var cwd: String = ""
     var projectRoot: String?
+    var currentDirectory: (@Sendable () -> String?)?
+    private var commandClick: TerminalViewportCell?
 
     private let terminalController: TerminalController
     private var pty: PtyProcess?
@@ -454,7 +456,37 @@ final class SessionTerminalView: AppTerminalView,
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
-        super.mouseDown(with: event)
+        commandClick = isCommandClick(event) && event.clickCount == 1
+            ? viewportCell(at: convert(event.locationInWindow, from: nil)) : nil
+        super.mouseDown(with: linkEvent(event))
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: linkEvent(event))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: linkEvent(event))
+        defer { commandClick = nil }
+        guard let cell = commandClick, isCommandClick(event),
+              cell == viewportCell(at: convert(event.locationInWindow, from: nil)),
+              let session = inMemorySession else { return }
+        resolveFile {
+            guard let text = session.readViewportText() else { return nil }
+            return TerminalLinkResolver.path(in: text, row: cell.row, column: cell.column)
+        }
+    }
+
+    private func isCommandClick(_ event: NSEvent) -> Bool {
+        event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command
+    }
+
+    private func linkEvent(_ event: NSEvent) -> NSEvent {
+        guard isCommandClick(event), isMouseCaptured else { return event }
+        return NSEvent.mouseEvent(with: event.type, location: event.locationInWindow,
+                                 modifierFlags: event.modifierFlags.union(.shift), timestamp: event.timestamp,
+                                 windowNumber: event.windowNumber, context: nil, eventNumber: event.eventNumber,
+                                 clickCount: event.clickCount, pressure: event.pressure) ?? event
     }
 
     private func isTaskDrag(_ pasteboard: NSPasteboard) -> Bool {
@@ -645,17 +677,27 @@ final class SessionTerminalView: AppTerminalView,
     }
 
     func terminalShouldHandleOpenURL(_ url: String, kind: TerminalOpenURLKind) -> Bool {
+        commandClick = nil
         if let parsed = URL(string: url),
            let scheme = parsed.scheme?.lowercased(),
            ["http", "https", "mailto"].contains(scheme) {
             NSWorkspace.shared.open(parsed)
             return true
         }
-        if let resolved = TerminalLinkResolver.resolve(url, cwd: cwd, projectRoot: projectRoot) {
-            onOpenFile?(resolved)
-            return true
+        guard !url.contains("://") || url.lowercased().hasPrefix("file://") else { return false }
+        resolveFile { url }
+        return true
+    }
+
+    private func resolveFile(_ path: @escaping @Sendable () -> String?) {
+        let lookup = Task.detached(priority: .userInitiated) { [cwd, projectRoot, currentDirectory] in
+            path().flatMap { TerminalLinkResolver.resolve($0, cwd: cwd, projectRoot: projectRoot,
+                                                         currentDirectory: { currentDirectory?() }) }
         }
-        return false
+        Task { [weak self] in
+            guard let file = await lookup.value, let self, inMemorySession != nil else { return }
+            onOpenFile?(file)
+        }
     }
 
     func terminalDidChangeFocus(_ focused: Bool) {}
@@ -751,6 +793,7 @@ final class TerminalRegistry {
         let sessionID = record.id
         v.cwd = record.cwd
         v.projectRoot = model?.project(record.projectID)?.path
+        v.currentDirectory = { [name = record.tmuxName] in tmux.currentDirectory(name) }
         v.onFocus = { [weak self] in self?.model?.focusedSessionID = sessionID }
         v.onRequestClose = { [weak self] in self?.model?.requestStopSession(sessionID) }
         v.onOpenFile = { [weak self] file in self?.model?.openTerminalFile(file, in: sessionID) }
