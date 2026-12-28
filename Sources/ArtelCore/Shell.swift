@@ -17,7 +17,7 @@ public enum Shell {
     @discardableResult
     public static func run(_ executable: String, _ args: [String], environment: [String: String]? = nil,
                            cwd: String? = nil, timeout: TimeInterval = 30,
-                           maxOutputBytes: Int = defaultMaxOutputBytes) throws -> ProcessResult {
+                           maxOutputBytes: Int = defaultMaxOutputBytes, input: Data? = nil) throws -> ProcessResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
@@ -26,7 +26,8 @@ public enum Shell {
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
-        p.standardInput = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        if let stdin { p.standardInput = stdin } else { p.standardInput = FileHandle.nullDevice }
         let sem = DispatchSemaphore(value: 0)
         p.terminationHandler = { _ in sem.signal() }
         try p.run()
@@ -35,13 +36,22 @@ public enum Shell {
         let shouldStop: @Sendable () -> Bool = { stopReading.withLock { $0 } }
         nonisolated(unsafe) var outData = Data(), errData = Data()
         let group = DispatchGroup()
+        if let input, let writer = stdin?.fileHandleForWriting {
+            group.enter()
+            DispatchQueue(label: "artel.shell.stdin").async {
+                _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                try? writer.write(contentsOf: input)
+                try? writer.close()
+                group.leave()
+            }
+        }
         group.enter()
-        DispatchQueue.global().async {
+        DispatchQueue(label: "artel.shell.stdout").async {
             outData = readBounded(out.fileHandleForReading, limit: maxOutputBytes, shouldStop: shouldStop)
             group.leave()
         }
         group.enter()
-        DispatchQueue.global().async {
+        DispatchQueue(label: "artel.shell.stderr").async {
             errData = readBounded(err.fileHandleForReading, limit: maxOutputBytes, shouldStop: shouldStop)
             group.leave()
         }
@@ -100,11 +110,13 @@ public enum Shell {
 }
 
 public enum ShellEnvironment {
-    public static func loadLoginEnvironment(timeout: TimeInterval = 8) -> [String: String] {
+    public static func loadLoginEnvironment(timeout: TimeInterval = 8, offline: Bool = false) -> [String: String] {
         var base = ProcessInfo.processInfo.environment
         let shell = base["SHELL"].flatMap { $0.isEmpty ? nil : $0 } ?? "/bin/zsh"
         let marker = "__ARTEL_ENV__"
-        if let result = try? Shell.run(shell, ["-l", "-c", "echo \(marker); /usr/bin/env -0"], timeout: timeout),
+        let command = [shell, "-l", "-c", "echo \(marker); /usr/bin/env -0"]
+        let launch = offline ? SeatbeltProfile.sandbox(command, network: "") : command
+        if let result = try? Shell.run(launch[0], Array(launch.dropFirst()), timeout: timeout),
            result.ok, let range = result.stdout.range(of: marker + "\n") {
             let payload = result.stdout[range.upperBound...]
             for entry in payload.split(separator: "\0") {
@@ -126,6 +138,27 @@ public enum ShellEnvironment {
             parts.append(extra)
         }
         return parts.joined(separator: ":")
+    }
+
+    public static func nvmExecutable(_ executable: String, in root: URL) -> String? {
+        let fm = FileManager.default
+        let versions = root.appendingPathComponent("versions/node")
+        let preferred = (try? String(contentsOf: root.appendingPathComponent("alias/default"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "v" })
+        let names = (try? fm.contentsOfDirectory(atPath: versions.path)) ?? []
+        let sorted = names.filter { $0.hasPrefix("v") }.sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+        let defaults = sorted.filter { name in
+            guard let preferred, !preferred.isEmpty else { return false }
+            return name == "v\(preferred)" || name.hasPrefix("v\(preferred).")
+        }
+        for name in defaults + sorted {
+            let bin = versions.appendingPathComponent("\(name)/bin")
+            let cli = bin.appendingPathComponent(executable).path
+            if fm.isExecutableFile(atPath: cli), fm.isExecutableFile(atPath: bin.appendingPathComponent("node").path) {
+                return cli
+            }
+        }
+        return nil
     }
 
     public static func which(_ name: String, path: String?) -> String? {

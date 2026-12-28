@@ -52,11 +52,14 @@ public enum NoTaskStore {
 
     public static func events(for archive: ArtelTask) -> [HookEvent] {
         let decoder = JSONDecoder.artel
-        return archive.sessions.flatMap { sessionID -> [HookEvent] in
+        let collected = archive.sessions.flatMap { sessionID -> [HookEvent] in
             let url = archive.directory.appendingPathComponent("logs/\(sessionID)-events.jsonl")
             guard let data = try? Data(contentsOf: url) else { return [] }
             return data.split(separator: 0x0A).compactMap { try? decoder.decode(HookEvent.self, from: Data($0)) }
-        }.sorted { $0.timestamp < $1.timestamp }
+        }
+        return collected.enumerated().sorted { a, b in
+            a.element.timestamp != b.element.timestamp ? a.element.timestamp < b.element.timestamp : a.offset < b.offset
+        }.map(\.element)
     }
 
     public static func files(for archive: ArtelTask) -> [URL] {
@@ -116,7 +119,7 @@ public enum NoTaskStore {
         task.agent = session.agentID
         task.model = session.model
         if !task.sessions.contains(session.id) { task.sessions.append(session.id) }
-        try TaskStore.save(task, project: project)
+        try TaskStore.save(task, project: project, includeRuntime: true)
         if existing == nil {
             try TaskHistory.append(TaskHistoryEntry(date: session.createdAt, actor: .artel, kind: .created,
                                                     text: "Session without a task archived"), in: dir)

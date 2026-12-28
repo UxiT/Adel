@@ -76,4 +76,37 @@ import Testing
         #expect(listed == ["keep.txt", ".gitmodules"])
         #expect(!listed.contains("vendor"))
     }
+
+    @Test func fileCompletionDetectsAtQueriesAndRanksMatches() throws {
+        let q1 = try #require(FileCompletion.query(in: "Check @src/App", caret: 14))
+        #expect(q1.text == "src/App" && q1.range == NSRange(location: 6, length: 8))
+        let q2 = try #require(FileCompletion.query(in: "@", caret: 1))
+        #expect(q2.text == "" && q2.range == NSRange(location: 0, length: 1))
+        #expect(FileCompletion.query(in: "mail user@example.com", caret: 21) == nil)
+
+        let files = [".artel/tasks/ADEL-1/task.md", "Sources/AppModel.swift", "Sources/Views/TaskApp.swift", "docs/app-guide.md"]
+        let hits = FileCompletion.candidates(FileCompletion.Query(text: "app", range: NSRange(location: 0, length: 4)), files: files)
+        #expect(!hits.contains { $0.path.hasPrefix(".artel/") })
+        #expect(hits.first?.path == "docs/app-guide.md" || hits.first?.path == "Sources/AppModel.swift")
+        #expect(hits.allSatisfy { $0.insertion == "@\($0.path)" })
+    }
+
+    @Test func fileCompletionHandlesSpecialCharsAndRanksBuckets() throws {
+        let bracketed = try #require(FileCompletion.query(in: "Edit @src/app/[id]/page.tsx", caret: 27))
+        #expect(bracketed.text == "src/app/[id]/page.tsx")
+        let scoped = try #require(FileCompletion.query(in: "(@packages/@org/a+b.ts", caret: 22))
+        #expect(scoped.text == "packages/@org/a+b.ts" && scoped.range == NSRange(location: 1, length: 21))
+
+        let files = [
+            "features/login/index.ts",
+            "src/my-login.swift",
+            "src/login.swift",
+            "src/login-view.swift",
+        ]
+        let query = FileCompletion.Query(text: "login", range: NSRange(location: 0, length: 6))
+        let top = FileCompletion.candidates(query, files: files, limit: 3)
+        #expect(top.map(\.path) == ["src/login.swift", "src/login-view.swift", "src/my-login.swift"])
+        let all = FileCompletion.candidates(query, files: files, limit: 10)
+        #expect(all.last?.path == "features/login/index.ts")
+    }
 }

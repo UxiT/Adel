@@ -538,4 +538,12 @@ private func fold(_ events: [HookEvent]) -> SessionStatus {
         #expect(state.lastSessionSettings?.kind == .agent)
         #expect(state.lastSessionSettings?.projectID == id)
     }
+
+    @Test func taskRuntimeStateRoundTrips() throws {
+        var state = AppState()
+        let runtime = TaskRuntimeState(branch: "artel/ADEL-1-fix", worktree: "/tmp/wt/ADEL-1", sessions: ["s1"])
+        state.taskRuntime["proj/ADEL-1"] = runtime
+        let decoded = try JSONDecoder.artel.decode(AppState.self, from: JSONEncoder.artel.encode(state))
+        #expect(decoded.taskRuntime["proj/ADEL-1"] == runtime)
+    }
 }

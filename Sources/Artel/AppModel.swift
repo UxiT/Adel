@@ -37,6 +37,14 @@ struct InstallRequest: Identifiable {
     let id = UUID()
     var title: String
     var command: String
+    var agentID: String? = nil
+}
+
+struct TunnelPasswordRequest: Identifiable {
+    let id = UUID()
+    let server: SeatbeltServer
+    let onSubmit: @MainActor () -> Void
+    let onCancel: @MainActor () -> Void
 }
 
 struct TerminalSearchState: Equatable {
@@ -59,12 +67,27 @@ final class AppModel {
             let old = usage.settings
             let new = state.settings.limits
             let oldAgents = usage.enabledAgents
-            let newAgents = Set(state.settings.enabledAgentIDs)
-            guard old != new || oldAgents != newAgents else { return }
+            let newAgents = Set(enabledBuiltInIDs)
+            let networkChanged = usage.network != state.settings.network
+            guard networkChanged || old != new || oldAgents != newAgents else { return }
+            if networkChanged {
+                usage.network = state.settings.network
+                saveImmediatelyAsync()
+            }
             usage.settings = new
             usage.enabledAgents = newAgents
             guard !isBootstrapping else { return }
-            if old.enabled != new.enabled || old.intervalMinutes != new.intervalMinutes
+            if networkChanged {
+                let updatedNetwork = state.settings.network
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.tunnels.sync(network: updatedNetwork)
+                    self.resumePendingNetworkSessions()
+                }
+                customAgentVersionCache.removeAll()
+                refreshCustomAgentVersions()
+            }
+            if networkChanged || old.enabled != new.enabled || old.intervalMinutes != new.intervalMinutes
                 || old.visibleAgents != new.visibleAgents || oldAgents != newAgents {
                 usage.start()
             }
@@ -94,6 +117,12 @@ final class AppModel {
     private(set) var kimiVersion: String?
     private(set) var codexPath: String?
     private(set) var codexVersion: String?
+    private(set) var agyPath: String?
+    private(set) var agyVersion: String?
+    private(set) var geminiPath: String?
+    private(set) var geminiVersion: String?
+    private var geminiEnvironment: [String: String] = [:]
+    private var codexEnvironment: [String: String] = [:]
     private(set) var tmuxPath: String?
     private(set) var tmuxVersion: String?
     private(set) var usingBundledTmux = false
@@ -128,10 +157,12 @@ final class AppModel {
     var keyWindowIsTask = false
     var flowHostIsTask = false
     var openedHistoryModified: Date?
+    @ObservationIgnored var openedLogsSignature = ""
     var taskWindowRequest = 0
     var attachmentsVersion = 0
     var debugOpenSettings = 0
     var historyVersion = 0
+    var taskLogsVersion = 0
     var focusedSessionID: String?
     var showDecisionInbox = false
     var contextUsage: [String: SessionContextUsage] = [:]
@@ -140,6 +171,7 @@ final class AppModel {
     var pendingProject: PendingProject?
     var newSessionRequest: NewSessionRequest?
     var installRequest: InstallRequest?
+    var tunnelPasswordRequest: TunnelPasswordRequest?
     var projectSettingsID: UUID?
     var errorMessage: String?
     var sessionToStop: SessionRecord?
@@ -151,6 +183,9 @@ final class AppModel {
     var customAgents: [CustomAgent] = []
     var customAgentErrors: [CustomAgentFileError] = []
     var selectedAgentID: String?
+    var networkAgentID: String?
+    var networkSettingsRequest = 0
+    var pendingNetworkSessions: Set<String> = []
     var customAgentPaths: [String: String] = [:]
     var customAgentVersions: [String: String] = [:]
     var pendingAgentTrust: PendingAgentTrust?
@@ -175,21 +210,39 @@ final class AppModel {
     var collapsedGroupKeys: Set<String> = []
     var editorRequest: EditorRequest?
     var doneRequest: DoneRequest?
+    var taskToDelete: ArtelTask?
+    var confirmClearDone = false
+    var clearDoneCandidateIDs: [String] = []
+    var projectFilesCache: [UUID: [String]] = [:]
+    @ObservationIgnored var projectFilesLoading: Set<UUID> = []
+    @ObservationIgnored var projectFilesLoadedAt: [UUID: Date] = [:]
+    @ObservationIgnored var storeArtelUserToggled: Set<UUID> = []
 
-    let agents = CodingAgents.all
+    var installedBuiltIns: [any CodingAgent] {
+        CodingAgents.all.filter { builtInPath(for: $0.agentID) != nil }
+    }
+
+    private var enabledBuiltInIDs: [String] {
+        state.settings.enabledAgentIDs.filter { builtInPath(for: $0) != nil }
+    }
+
     var enabledAgents: [any CodingAgent] {
-        state.settings.enabledAgentIDs.map { CodingAgents.agent(forID: $0) }
+        enabledBuiltInIDs.map { CodingAgents.agent(forID: $0) }
     }
     let terminals = TerminalRegistry()
     let notifier = Notifier()
     let usage = UsageMonitor()
+    let tunnels = SeatbeltTunnelManager()
     private(set) var tmux: Tmux?
     private(set) var git: Git?
     var tmuxForTerminals: Tmux? { tmux }
     var terminalEpoch: [String: Int] = [:]
     var terminalSearch: [String: TerminalSearchState] = [:]
     var terminalBellPulse: [String: Int] = [:]
+    private var terminalDirectories: [String: String] = [:]
+    @ObservationIgnored private var terminalDirectoryRefresh: Task<Void, Never>?
     @ObservationIgnored var codexPermissionChecks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var terminalTitleChecks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored var resolvedPermissions: [String: PendingPermissionKey] = [:]
     @ObservationIgnored var launchingSessions: Set<String> = []
     @ObservationIgnored var pendingReattach: Set<String> = []
@@ -228,10 +281,17 @@ final class AppModel {
         if let custom = found as? CustomAgent {
             return customAgentPath(for: custom)
         }
-        switch found.agentID {
+        return builtInPath(for: found.agentID)
+    }
+
+    func builtInPath(for id: String?) -> String? {
+        switch id {
+        case ClaudeCodeAgent.id: return claudePath
         case KimiCodeAgent.id: return kimiPath
         case CodexAgent.id: return codexPath
-        default: return claudePath
+        case AntigravityAgent.id: return agyPath
+        case GeminiAgent.id: return geminiPath
+        default: return nil
         }
     }
 
@@ -259,14 +319,15 @@ final class AppModel {
         defer { isBootstrapping = false }
         refreshGitRepoFlagsAsync()
         await terminals.loadTerminfo()
+        let offline = state.settings.network.needsOfflineProbes
         let (env, shell) = await Task.detached {
-            let env = Self.sessionEnvironment(ShellEnvironment.loadLoginEnvironment())
+            let env = Self.sessionEnvironment(ShellEnvironment.loadLoginEnvironment(offline: offline))
             let shell = env["SHELL"] ?? ""
             return (env, FileManager.default.isExecutableFile(atPath: shell) ? shell : "/bin/zsh")
         }.value
         loginEnvironment = env
         loginShell = shell
-        detectTools()
+        await detectTools()
         await reloadCustomAgentsAsync()
         let hasKimi = kimiPath != nil
         let bundleExecutable = Bundle.main.executableURL
@@ -300,17 +361,30 @@ final class AppModel {
         }
         notifier.setUp()
         await restoreSessionsAsync()
+        refreshTerminalDirectories()
         await reloadAllTasksAsync()
         for record in state.sessions where record.taskID == nil && !record.isTerminal {
             archiveSession(record, captureTranscript: true)
         }
         startReconciling()
         usage.environment = loginEnvironment
+        tunnels.baseEnvironment = loginEnvironment
+        await tunnels.adoptPersistedTunnels(servers: state.settings.network.servers)
         AppFonts.shared.settings = state.settings.fonts
+        usage.network = state.settings.network
         usage.settings = state.settings.limits
-        usage.enabledAgents = Set(state.settings.enabledAgentIDs)
+        usage.enabledAgents = Set(enabledBuiltInIDs)
+        usage.ensureTunnel = { [weak self] profile in
+            guard let self else { return }
+            try await self.ensureSeatbeltTunnel(for: profile)
+        }
         usage.onAlert = { [weak self] agentID, w in self?.notifier.postLimit(agentID: agentID, w) }
+        Task { [weak self] in
+            guard let self else { return }
+            await self.tunnels.sync(network: self.state.settings.network)
+        }
         usage.start()
+        resumePendingNetworkSessions()
         updateBadge()
     }
 
@@ -318,7 +392,7 @@ final class AppModel {
         var env = env
         for key in ["CODEX_THREAD_ID", "CODEX_SHELL", "CODEX_MANAGED_BY_NPM",
                     "TMUX", "TMUX_PANE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SSE_PORT",
-                    ArtelEnv.sessionID, ArtelEnv.socket, ArtelEnv.eventsDir,
+                    ArtelEnv.sessionID, ArtelEnv.terminalID, ArtelEnv.socket, ArtelEnv.eventsDir,
                     LegacyAide.sessionIDEnv, LegacyAide.socketEnv, LegacyAide.eventsDirEnv] {
             env.removeValue(forKey: key)
         }
@@ -327,36 +401,65 @@ final class AppModel {
         return env
     }
 
-    func detectTools() {
-        let path = loginEnvironment["PATH"]
-        let fm = FileManager.default
-        func resolve(_ override: String?, _ name: String) -> String? {
-            if let override, !override.isEmpty { return fm.isExecutableFile(atPath: override) ? override : nil }
-            return ShellEnvironment.which(name, path: path)
-        }
-        claudePath = resolve(state.settings.claudePath, "claude")
-        kimiPath = resolve(state.settings.kimiPath, "kimi")
-        codexPath = resolve(state.settings.codexPath, "codex")
-        if codexPath == nil, (state.settings.codexPath ?? "").isEmpty {
-            let nvm = loginEnvironment["NVM_DIR"].map { URL(fileURLWithPath: $0) }
+    func detectTools() async {
+        toolVersionGeneration += 1
+        let generation = toolVersionGeneration
+        let env = loginEnvironment
+        let path = env["PATH"]
+        let settings = state.settings
+        let tools = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            let nvm = env["NVM_DIR"].map { URL(fileURLWithPath: $0) }
                 ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".nvm")
-            codexPath = CodexAgent.nvmExecutable(in: nvm)
+            func resolve(_ override: String?, _ name: String, node: Bool = false) -> String? {
+                if let override, !override.isEmpty {
+                    let expanded = (override as NSString).expandingTildeInPath
+                    return fm.isExecutableFile(atPath: expanded) ? expanded : nil
+                }
+                return ShellEnvironment.which(name, path: path) ?? (node ? ShellEnvironment.nvmExecutable(name, in: nvm) : nil)
+            }
+            func nodeEnvironment(_ cli: String?) -> [String: String] {
+                guard let cli else { return env }
+                let bin = URL(fileURLWithPath: cli).deletingLastPathComponent()
+                guard fm.isExecutableFile(atPath: bin.appendingPathComponent("node").path) else { return env }
+                var result = env
+                result["PATH"] = bin.path + ":" + (path ?? "")
+                return result
+            }
+            let codex = resolve(settings.codexPath, "codex", node: true)
+            let gemini = resolve(settings.geminiPath, "gemini", node: true)
+            return (claude: resolve(settings.claudePath, "claude"), kimi: resolve(settings.kimiPath, "kimi"),
+                    codex: codex, codexEnv: nodeEnvironment(codex), agy: resolve(settings.agyPath, "agy"),
+                    gemini: gemini, geminiEnv: nodeEnvironment(gemini), tmux: settings.preferBundledTmux ? nil : resolve(settings.tmuxPath, "tmux"),
+                    brew: resolve(nil, "brew"), git: resolve(nil, "git"))
+        }.value
+        guard generation == toolVersionGeneration else { return }
+        claudePath = tools.claude
+        kimiPath = tools.kimi
+        codexPath = tools.codex
+        codexEnvironment = tools.codexEnv
+        agyPath = tools.agy
+        geminiPath = tools.gemini
+        geminiEnvironment = tools.geminiEnv
+        if let selectedAgentID, selectedAgentID.hasPrefix("builtin:"), builtInAgent(forSelection: selectedAgentID) == nil {
+            self.selectedAgentID = nil
         }
+        usage.agyPath = agyPath
         usage.codexCLI = codexPath.map { ($0, codexEnvironment) }
-        let systemTmux = state.settings.preferBundledTmux ? nil : resolve(state.settings.tmuxPath, "tmux")
+        let systemTmux = tools.tmux
         if let systemTmux {
             tmuxPath = systemTmux
             usingBundledTmux = false
         } else if (try? installHelper("tmux", to: AppPaths.bundledTmux)) != nil,
-                  fm.isExecutableFile(atPath: AppPaths.bundledTmux.path) {
+                  FileManager.default.isExecutableFile(atPath: AppPaths.bundledTmux.path) {
             tmuxPath = AppPaths.bundledTmux.path
             usingBundledTmux = true
         } else {
             tmuxPath = nil
             usingBundledTmux = false
         }
-        brewPath = ShellEnvironment.which("brew", path: path)
-        git = Git(executable: ShellEnvironment.which("git", path: path) ?? "/usr/bin/git", environment: loginEnvironment)
+        brewPath = tools.brew
+        git = Git(executable: tools.git ?? "/usr/bin/git", environment: loginEnvironment)
         if let tmuxPath {
             tmux = LegacyAide.adoptTmuxServer(Tmux(executable: tmuxPath, environment: loginEnvironment))
         } else {
@@ -372,46 +475,48 @@ final class AppModel {
         let claude = claudePath
         let kimi = kimiPath
         let codex = codexPath
+        let agy = agyPath
+        let gemini = geminiPath
+        let geminiEnv = geminiEnvironment
         let tmuxBin = tmux
         let env = loginEnvironment
         let codexEnv = codexEnvironment
+        let network = state.settings.network
         Task.detached(priority: .utility) { [weak self] in
-            async let cVer: String? = claude.flatMap { path in
-                try? Shell.run(path, ["--version"], environment: env, timeout: 10)
-            }.flatMap { $0.ok ? $0.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
-            async let kVer: String? = kimi.flatMap { path in
-                try? Shell.run(path, ["--version"], environment: env, timeout: 10)
-            }.flatMap { $0.ok ? $0.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
-            async let xVer: String? = codex.flatMap { path in
-                try? Shell.run(path, ["--version"], environment: codexEnv, timeout: 10)
-            }.flatMap { $0.ok ? $0.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil }
-            async let tVer: String? = tmuxBin?.version()
-            let (cv, kv, xv, tv) = await (cVer, kVer, xVer, tVer)
+            @Sendable func version(_ cli: String?, _ environment: [String: String]) -> String? {
+                guard let cli, let result = try? network.version(cli, environment: environment, timeout: 10), result.ok else { return nil }
+                return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            async let cVer = version(claude, env)
+            async let kVer = version(kimi, env)
+            async let xVer = version(codex, codexEnv)
+            async let aVer = version(agy, env)
+            async let gVer = version(gemini, geminiEnv)
+            async let tVer = tmuxBin?.version()
+            let (cv, kv, xv, av, gv, tv) = await (cVer, kVer, xVer, aVer, gVer, tVer)
             await MainActor.run { [weak self] in
                 guard let self, self.toolVersionGeneration == generation else { return }
                 self.claudeVersion = cv
                 self.kimiVersion = kv
                 self.codexVersion = xv
+                self.agyVersion = av
+                self.geminiVersion = gv
                 self.tmuxVersion = tv
             }
         }
     }
 
-    private var codexEnvironment: [String: String] {
-        var env = loginEnvironment
-        if let codexPath {
-            let bin = URL(fileURLWithPath: codexPath).deletingLastPathComponent()
-            if FileManager.default.isExecutableFile(atPath: bin.appendingPathComponent("node").path) {
-                env["PATH"] = bin.path + ":" + (env["PATH"] ?? "")
-            }
-        }
-        return env
-    }
-
     func recheckTools() async {
         let wasReady = isReady
-        detectTools()
-        usage.refreshNow(CodexAgent.id)
+        await detectTools()
+        let enabled = Set(enabledBuiltInIDs)
+        if usage.enabledAgents != enabled {
+            usage.enabledAgents = enabled
+            usage.start()
+        } else {
+            usage.refreshNow(CodexAgent.id)
+            usage.refreshNow(AntigravityAgent.id)
+        }
         if kimiPath != nil {
             await Task.detached(priority: .utility) {
                 try? KimiCodeAgent.installConfig(hookBinary: AppPaths.hookBinary.path)
@@ -514,9 +619,11 @@ final class AppModel {
 
         for plan in plans {
             guard var record = self.record(plan.id) else { continue }
+            let needsNetwork = !plan.isAlive && !record.exited && networkMode(for: record) == .undecided
             if plan.isTerminal {
                 setStatus(SessionStatus(activity: .idle), for: record.id)
-                if !plan.isAlive { relaunch(record) }
+                if needsNetwork { pendingNetworkSessions.insert(record.id) }
+                else if !plan.isAlive { relaunch(record) }
                 continue
             }
             logOffsets[record.id] = plan.nextOffset
@@ -537,6 +644,10 @@ final class AppModel {
                 status.activity = .exited
                 setStatus(status, for: record.id)
                 refreshContextUsage(for: record)
+            } else if needsNetwork {
+                pendingNetworkSessions.insert(record.id)
+                status.activity = .idle
+                setStatus(status, for: record.id)
             } else {
                 setStatus(status, for: record.id)
                 relaunch(record, precomputedCanResume: plan.canResume)
@@ -674,16 +785,37 @@ final class AppModel {
         let used = Set(state.projects.map { ProjectPalette.index($0.colorIndex) })
         let color = (0..<ProjectPalette.colors.count).first { !used.contains($0) } ?? state.projects.count
         let project = Project(name: url.lastPathComponent, path: url.path, colorIndex: color,
-                              defaultModel: state.settings.defaultModel(for: suggestedAgentID))
+                              defaultModel: state.settings.defaultModel(for: suggestedAgentID),
+                              storeArtelInGit: false)
         state.projects.append(project)
         if let knownIsGit {
             knownGitRepoChecks.insert(project.id)
             if knownIsGit { gitRepoProjects.insert(project.id) }
         }
+        detectTrackedArtelAsync(for: project)
         refreshGitState(for: project)
         reloadTasks(of: project)
         reloadCustomAgents()
         refreshArtelDirty()
+    }
+
+    private func detectTrackedArtelAsync(for project: Project) {
+        guard let git else { return }
+        let projectID = project.id
+        let repoPath = project.path
+        let url = project.url
+        Task.detached(priority: .utility) { [weak self] in
+            guard ProjectValidator.isGitRepository(url) else { return }
+            let dirName = TaskStore.dirName(project)
+            guard git.hasTrackedFiles(in: dirName, repo: repoPath) else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.storeArtelUserToggled.contains(projectID),
+                      let i = self.state.projects.firstIndex(where: { $0.id == projectID }),
+                      !self.state.projects[i].storeArtelInGit else { return }
+                self.state.projects[i].storeArtelInGit = true
+                self.refreshArtelDirty()
+            }
+        }
     }
 
     func removeProject(_ project: Project) {
@@ -704,6 +836,34 @@ final class AppModel {
         taskFingerprints.removeValue(forKey: project.id)
         noTaskFingerprints.removeValue(forKey: project.id)
         projectAgentsFingerprints.removeValue(forKey: project.id)
+        let prefix = project.id.uuidString + "/"
+        for key in Array(pendingTaskSaves.keys) where key.hasPrefix(prefix) {
+            pendingTaskSaves.removeValue(forKey: key)?.cancel()
+        }
+        taskBaselines = taskBaselines.filter { !$0.key.hasPrefix(prefix) }
+        state.taskRuntime = state.taskRuntime.filter { !$0.key.hasPrefix(prefix) }
+        taskFilter.projects.remove(project.id)
+        collapsedProjectIDs.remove(project.id)
+        if selectedTaskID?.hasPrefix(prefix) == true { selectedTaskID = nil }
+        if openedTaskID?.hasPrefix(prefix) == true { openedTaskID = nil }
+        if openedNoTaskID?.hasPrefix(prefix) == true { openedNoTaskID = nil }
+        if taskToDelete?.projectID == project.id { taskToDelete = nil }
+        if taskLaunch?.taskID.hasPrefix(prefix) == true { taskLaunch = nil }
+        if doneRequest?.taskID.hasPrefix(prefix) == true { doneRequest = nil }
+        if commitRequest?.projectID == project.id { commitRequest = nil }
+        if newTaskDraft?.projectID == project.id {
+            cleanupStagedDraft(newTaskDraft?.stagedAttachmentsDir)
+            newTaskDraft = nil
+        }
+        if docsProjectID == project.id {
+            docsProjectID = state.projects.first?.id
+            docsPath = nil
+        }
+        if projectSettingsID == project.id { projectSettingsID = nil }
+        projectFilesCache.removeValue(forKey: project.id)
+        projectFilesLoading.remove(project.id)
+        projectFilesLoadedAt.removeValue(forKey: project.id)
+        storeArtelUserToggled.remove(project.id)
         reloadCustomAgents()
     }
 
@@ -712,8 +872,23 @@ final class AppModel {
         let old = state.projects[i]
         state.projects[i] = project
         if old.storeArtelInGit != project.storeArtelInGit {
-            do { try ArtelGitignore.apply(storeInGit: project.storeArtelInGit, project: project) } catch {
-                errorMessage = "Couldn't update .gitignore: \(error.localizedDescription)"
+            storeArtelUserToggled.insert(project.id)
+            if !project.storeArtelInGit { artelDirty.remove(project.id) }
+            let updated = project
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let result = Result<Void, Error> {
+                    try TaskStore.syncArtelGitignore(updated)
+                    if updated.storeArtelInGit {
+                        try ArtelGitignore.apply(storeInGit: true, project: updated)
+                    }
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    if case .failure(let error) = result {
+                        self.errorMessage = "Couldn't update .gitignore: \(error.localizedDescription)"
+                    }
+                    self.refreshArtelDirty()
+                }
             }
         }
         if old.name != project.name { reloadTasks(of: project) }
@@ -882,6 +1057,7 @@ final class AppModel {
             errorMessage = "Agent “\(agentID)” was not found. Recreate its .toml file or choose another agent."
             return nil
         }
+        guard checkNetwork(for: resolvedAgent) else { return nil }
         guard tmux != nil, agentPath(for: agentID, projectID: project.id) != nil else {
             errorMessage = "Install tmux and \(resolvedAgent.displayName) (\(resolvedAgent.executableName)) first."
             return nil
@@ -910,8 +1086,11 @@ final class AppModel {
     }
 
     func relaunch(_ record: SessionRecord, precomputedCanResume: Bool? = nil) {
+        guard checkNetwork(for: record.isTerminal ? nil : agent(for: record)) else { return }
         var record = record
         if record.isTerminal {
+            pendingNetworkSessions.remove(record.id)
+            terminalDirectories[record.id] = nil
             record.exited = false
             replace(record)
             setStatus(SessionStatus(activity: .idle), for: record.id)
@@ -931,6 +1110,7 @@ final class AppModel {
         }) else {
             return
         }
+        pendingNetworkSessions.remove(record.id)
         let currentStatus = status(record.id)
         let conversation = record.conversationID ?? currentStatus.claudeSessionID
         let transcriptPath = currentStatus.transcriptPath
@@ -984,7 +1164,7 @@ final class AppModel {
     func launch(_ record: SessionRecord, resume: Bool, prompt: String?, killExisting: Bool = false) {
         if record.isTerminal { return launchTerminal(record, killExisting: killExisting) }
         let sessionAgent = agent(for: record)
-        guard let tmux, let executable = agentPath(for: record.agentID, projectID: record.projectID),
+        guard tmux != nil, let executable = agentPath(for: record.agentID, projectID: record.projectID),
               let conversationID = record.conversationID else {
             launchingSessions.remove(record.id)
             return
@@ -998,6 +1178,9 @@ final class AppModel {
                               addDirs: addDirs, cwd: record.cwd)
         let hookDriver = hookDriver(for: record)
         var env = sessionAgent.extraEnvironment
+        if (sessionAgent.baseAgentID ?? record.agentID) == GeminiAgent.id, env["PATH"] == nil {
+            env["PATH"] = geminiEnvironment["PATH"]
+        }
         if hookDriver == CodexAgent.id {
             if env["PATH"] == nil { env["PATH"] = codexEnvironment["PATH"] }
             if env["CODEX_HOME"] == nil { env["CODEX_HOME"] = loginEnvironment["CODEX_HOME"] }
@@ -1011,49 +1194,166 @@ final class AppModel {
         let supportsHooks = sessionAgent.supportsHooks
         let promptDelivery = sessionAgent.promptDelivery
         let sessionID = record.id
-        let tmuxName = record.tmuxName
-        let cwd = record.cwd
         let priorTranscriptPath = status(sessionID).transcriptPath
+        let environment = env
+        launchProcess(record, base: sessionAgent.baseAgentID, killExisting: killExisting,
+                      waitForClient: hookDriver == CodexAgent.id, build: { (command, environment) }) { model in
+            if !supportsHooks {
+                model.setStatus(SessionStatus(activity: .ready), for: sessionID)
+            } else if hookDriver == CodexAgent.id, (effectivePrompt ?? "").isEmpty,
+                      model.status(sessionID).activity == .starting {
+                model.setStatus(SessionStatus(activity: .ready,
+                                              claudeSessionID: resume ? conversationID : nil,
+                                              transcriptPath: resume ? priorTranscriptPath : nil),
+                                for: sessionID)
+            }
+            if promptDelivery == .paste, let effectivePrompt, !effectivePrompt.isEmpty, !resume {
+                model.deliverPrompt(effectivePrompt, to: sessionID, waitForReady: supportsHooks)
+            }
+        }
+    }
 
-        launchingSessions.insert(sessionID)
-        tmuxQueue.async { [weak self] in
-            if killExisting { tmux.kill(tmuxName) }
-            let result = Result {
-                try tmux.newSession(name: tmuxName, cwd: cwd, env: env, command: command,
-                                    waitForClient: hookDriver == CodexAgent.id)
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.launchingSessions.remove(sessionID)
-                let needsReattach = self.pendingReattach.remove(sessionID) != nil
-                guard self.record(sessionID) != nil else { return }
-                switch result {
-                case .success:
-                    if !supportsHooks {
-                        self.setStatus(SessionStatus(activity: .ready), for: sessionID)
-                    } else if hookDriver == CodexAgent.id, (effectivePrompt ?? "").isEmpty {
-                        if self.status(sessionID).activity == .starting {
-                            self.setStatus(SessionStatus(activity: .ready,
-                                                         claudeSessionID: resume ? conversationID : nil,
-                                                         transcriptPath: resume ? priorTranscriptPath : nil),
-                                           for: sessionID)
-                        }
-                    }
-                    if needsReattach {
-                        self.terminals.discard(sessionID)
-                        self.terminalEpoch[sessionID, default: 0] += 1
-                    }
-                    if promptDelivery == .paste, let effectivePrompt, !effectivePrompt.isEmpty, !resume {
-                        self.deliverPrompt(effectivePrompt, to: sessionID, waitForReady: supportsHooks)
-                    }
-                case .failure(let error):
-                    var s = self.status(sessionID)
-                    s.activity = .error
-                    s.message = error.localizedDescription
-                    self.setStatus(s, for: sessionID)
-                    self.updateBadge()
+    func openNetworkSettings(for agentID: String? = nil) {
+        networkAgentID = agentID
+        networkSettingsRequest += 1
+    }
+
+    func checkNetwork(for agent: (any CodingAgent)?) -> Bool {
+        let id = agent?.agentID ?? AgentNetwork.terminalID
+        guard state.settings.network.mode(for: id, base: agent?.baseAgentID) != .undecided else {
+            openNetworkSettings(for: id)
+            return false
+        }
+        return true
+    }
+
+    private func networkMode(for record: SessionRecord) -> AgentNetwork.Mode {
+        let base = record.isTerminal ? nil : agent(for: record).baseAgentID
+        return state.settings.network.mode(for: record.isTerminal ? AgentNetwork.terminalID : record.agentID, base: base)
+    }
+
+    private func resumePendingNetworkSessions() {
+        for id in pendingNetworkSessions {
+            guard let record = record(id), networkMode(for: record) != .undecided else { continue }
+            relaunch(record)
+        }
+    }
+
+    func usesPreviousNetwork(_ record: SessionRecord) -> Bool {
+        guard !record.exited, !pendingNetworkSessions.contains(record.id) else { return false }
+        let network = state.settings.network
+        let base = record.isTerminal || (network.overrides.isEmpty && network.directAgents.isEmpty)
+            ? nil : agent(for: record).baseAgentID
+        let id = record.isTerminal ? AgentNetwork.terminalID : record.agentID
+        switch network.mode(for: id, base: base) {
+        case .undecided: return record.seatbeltProfile == nil
+        case .direct: return false
+        case .seatbelt: break
+        }
+        guard let expected = try? network.profile(for: id, base: base) else { return true }
+        return record.seatbeltProfile != expected
+    }
+
+    func ensureSeatbeltTunnel(for profile: SeatbeltProfile) async throws {
+        guard let server = state.settings.network.server(id: profile.serverID) else { return }
+        try await tunnels.ensureTunnel(for: server)
+    }
+
+    func ensureSeatbeltTunnel(for agentID: String?, base: String?) async throws {
+        guard let server = state.settings.network.server(for: agentID, base: base) else { return }
+        try await tunnels.ensureTunnel(for: server)
+    }
+
+    func launchProcess(_ record: SessionRecord, base: String? = nil, killExisting: Bool, waitForClient: Bool = false,
+                       build: @escaping @Sendable () -> ([String], [String: String]),
+                       started: @escaping @MainActor (AppModel) -> Void = { _ in }) {
+        guard let tmux else { return }
+        let network = state.settings.network
+        let agentID = record.isTerminal ? AgentNetwork.terminalID : record.agentID
+        let id = record.id
+        let epoch = terminalEpoch[id, default: 0]
+        if killExisting { tmuxQueue.async { tmux.kill(record.tmuxName) } }
+        launchingSessions.insert(id)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.ensureSeatbeltTunnel(for: agentID, base: base)
+                let prepared = await Task.detached(priority: .userInitiated) {
+                    let (command, env) = build()
+                    return try network.prepare(command, environment: env, agentID: agentID, base: base)
+                }.result
+                guard self.record(id) != nil, self.terminalEpoch[id, default: 0] == epoch else { return }
+                let launch = try prepared.get()
+                guard try self.state.settings.network.profile(for: agentID, base: base) == launch.profile else {
+                    throw SeatbeltError.notConfigured
                 }
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    self.tmuxQueue.async {
+                        continuation.resume(with: Result {
+                            try tmux.newSession(name: record.tmuxName, cwd: record.cwd, env: launch.environment,
+                                                command: launch.command, waitForClient: waitForClient)
+                        })
+                    }
+                }
+                guard var current = self.record(id), self.terminalEpoch[id, default: 0] == epoch else { return }
+                if current.seatbeltProfile != launch.profile {
+                    current.seatbeltProfile = launch.profile
+                    self.replace(current)
+                    self.saveImmediatelyAsync()
+                }
+                self.launchingSessions.remove(id)
+                if self.pendingReattach.remove(id) != nil {
+                    self.terminals.discard(id)
+                    self.terminalEpoch[id, default: 0] += 1
+                }
+                started(self)
+            } catch SeatbeltServerError.passwordRequired {
+                guard self.record(id) != nil, self.terminalEpoch[id, default: 0] == epoch else { return }
+                self.launchingSessions.remove(id)
+                if let server = self.state.settings.network.server(for: agentID, base: base) {
+                    self.tunnelPasswordRequest = TunnelPasswordRequest(server: server, onSubmit: { [weak self] in
+                        self?.launchProcess(record, base: base, killExisting: false, waitForClient: waitForClient,
+                                            build: build, started: started)
+                    }, onCancel: { [weak self] in
+                        guard let self, var current = self.record(id), self.terminalEpoch[id, default: 0] == epoch else { return }
+                        self.pendingReattach.remove(id)
+                        if record.isTerminal {
+                            self.stopSession(id)
+                        } else {
+                            current.exited = true
+                            self.replace(current)
+                            var status = self.status(id)
+                            status.activity = .exited
+                            status.message = SeatbeltServerError.passwordRequired(server.displayName).localizedDescription
+                            self.setStatus(status, for: id)
+                            self.updateBadge()
+                        }
+                    })
+                } else {
+                    self.failLaunch(record: record, id: id, epoch: epoch,
+                                    message: SeatbeltServerError.serverNotFound.localizedDescription)
+                }
+            } catch {
+                self.failLaunch(record: record, id: id, epoch: epoch, message: error.localizedDescription)
             }
+        }
+    }
+
+    private func failLaunch(record: SessionRecord, id: String, epoch: Int, message: String) {
+        guard var current = self.record(id), terminalEpoch[id, default: 0] == epoch else { return }
+        launchingSessions.remove(id)
+        pendingReattach.remove(id)
+        errorMessage = message
+        if record.isTerminal {
+            stopSession(id)
+        } else {
+            current.exited = true
+            replace(current)
+            var status = status(id)
+            status.activity = .exited
+            status.message = message
+            setStatus(status, for: id)
+            updateBadge()
         }
     }
 
@@ -1070,25 +1370,30 @@ final class AppModel {
             } else {
                 try? await Task.sleep(for: .milliseconds(1500))
             }
-            guard let self, let record = self.record(sessionID), let tmux = self.tmux else { return }
+            guard let self, let record = self.record(sessionID), !record.exited, !self.usesPreviousNetwork(record),
+                  let tmux = self.tmux else { return }
             try? await tmux.pasteAsync(prompt, into: record.tmuxName, submit: true)
         }
     }
 
-    func stopSession(_ id: String, saveImmediately: Bool = true) {
+    func stopSession(_ id: String, saveImmediately: Bool = true, archive: Bool = true) {
         guard let record = record(id) else { return }
         let tmux = self.tmux
         let tmuxName = record.tmuxName
         pendingArchiveTasks.removeValue(forKey: id)?.cancel()
-        archiveSession(record, captureTranscript: true, forceModelUpdate: true)
+        if archive {
+            archiveSession(record, captureTranscript: true, forceModelUpdate: true)
+        }
         terminals.discard(id)
         removePane(id, fromTab: record.tabID)
         state.sessions.removeAll { $0.id == id }
         removeStatus(for: id)
         launchingSessions.remove(id)
+        pendingNetworkSessions.remove(id)
         pendingReattach.remove(id)
         pendingStopChecks.remove(id)
         cancelCodexPermissionCheck(for: id)
+        terminalTitleChecks.removeValue(forKey: id)?.cancel()
         resolvedPermissions.removeValue(forKey: id)
         handledSocketEvents.removeValue(forKey: id)
         logOffsets.removeValue(forKey: id)
@@ -1096,6 +1401,7 @@ final class AppModel {
         lastArchivedTranscriptSizes.removeValue(forKey: id)
         terminalSearch.removeValue(forKey: id)
         terminalBellPulse.removeValue(forKey: id)
+        terminalDirectories.removeValue(forKey: id)
         contextUsage.removeValue(forKey: id)
         transcriptSizes.removeValue(forKey: id)
         if state.expandedSessionID == id { state.expandedSessionID = nil }
@@ -1142,7 +1448,11 @@ final class AppModel {
     }
 
     private func handleSessionProcessExited(_ id: String) {
-        guard var record = record(id) else { return }
+        guard var record = record(id), !pendingNetworkSessions.contains(id) else { return }
+        if isBootstrapping && networkMode(for: record) == .undecided && !record.exited {
+            pendingNetworkSessions.insert(id)
+            return
+        }
         if record.isTerminal { return stopSession(id) }
         record.exited = true
         replace(record)
@@ -1164,11 +1474,20 @@ final class AppModel {
     func rename(_ id: String, to name: String) {
         guard var r = record(id), !name.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         r.name = name
+        r.awaitsTerminalPrompt = false
+        terminalTitleChecks.removeValue(forKey: id)?.cancel()
         replace(r)
     }
 
     func handle(_ event: HookEvent) {
-        guard let record = record(event.artelSessionID), !record.isTerminal else { return }
+        guard var record = record(event.artelSessionID) else { return }
+        if record.isTerminal {
+            if let prompt = event.terminalPrompt, record.applyTerminalPrompt(prompt) {
+                terminalTitleChecks.removeValue(forKey: record.id)?.cancel()
+                replace(record)
+            }
+            return
+        }
         var queue = handledSocketEvents[record.id] ?? []
         queue.append(event)
         if queue.count > 256 {
@@ -1232,6 +1551,32 @@ final class AppModel {
         }
     }
 
+    func displayedDirectory(for record: SessionRecord) -> String {
+        record.isTerminal ? terminalDirectories[record.id] ?? record.cwd : record.cwd
+    }
+
+    func refreshTerminalDirectories() {
+        guard terminalDirectoryRefresh == nil, let tmux, section == .workspace else { return }
+        let visible = Set(paneIDs(inTab: selectedTabID)).subtracting(pendingNetworkSessions).subtracting(launchingSessions)
+        func needsDirectory(_ record: SessionRecord) -> Bool {
+            record.isTerminal && !record.exited && visible.contains(record.id)
+        }
+        guard state.sessions.contains(where: needsDirectory) else { return }
+        let epochs = terminalEpoch
+        terminalDirectoryRefresh = Task { [weak self] in
+            let paths = await Task.detached(priority: .utility) { tmux.currentDirectories() }.value
+            guard let self, !Task.isCancelled else { return }
+            self.terminalDirectoryRefresh = nil
+            var updated = self.terminalDirectories
+            for record in self.state.sessions where needsDirectory(record) {
+                guard self.terminalEpoch[record.id] == epochs[record.id],
+                      let path = paths[record.tmuxName] else { continue }
+                updated[record.id] = path == record.cwd ? nil : path
+            }
+            if updated != self.terminalDirectories { self.terminalDirectories = updated }
+        }
+    }
+
     @ObservationIgnored var logOffsets: [String: UInt64] = [:]
     @ObservationIgnored private var reconcileTimer: Timer?
 
@@ -1274,6 +1619,7 @@ final class AppModel {
 
     private func reconcileLogs() {
         pollTick += 1
+        if NSApp.isActive || pollTick.isMultiple(of: 5) { refreshTerminalDirectories() }
         let gitInterval: TimeInterval = (NSApp?.isActive ?? true) ? 10 : 60
         if Date().timeIntervalSince(lastGitPollAt) >= gitInterval {
             refreshArtelDirty()
@@ -1289,7 +1635,9 @@ final class AppModel {
         let liveIDs = liveNoTaskSessionIDs
         let runCleanup = pollTick == 1 || pollTick % 900 == 0
         let openedHistoryURL = task(openedTaskID)?.directory.appendingPathComponent(TaskHistory.fileName)
+        let openedLogsURL = task(openedTaskID)?.directory.appendingPathComponent("logs", isDirectory: true)
         let prevHistoryModified = openedHistoryModified
+        let prevLogsSignature = openedLogsSignature
         let tmuxRef = tmux
         let sessionsToCheck: [(id: String, tmuxName: String, prevOffset: UInt64, deferPermission: Bool, checkCodexPane: Bool)] = state.sessions
             .filter { !$0.isTerminal }
@@ -1350,6 +1698,22 @@ final class AppModel {
                     histChanged = true
                 }
             }
+            var logsSig = ""
+            var logsChanged = false
+            if let openedLogsURL {
+                let fm = FileManager.default
+                let items = ((try? fm.contentsOfDirectory(at: openedLogsURL, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey], options: [.skipsHiddenFiles])) ?? [])
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                logsSig = items.map { url in
+                    let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    let sz = vals?.fileSize ?? 0
+                    let ts = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                    return "\(url.lastPathComponent):\(sz):\(Int(ts))"
+                }.joined(separator: "|")
+                if logsSig != prevLogsSignature {
+                    logsChanged = true
+                }
+            }
             var logsOut: [LogDelta] = []
             var codexPaneOut: [(id: String, visiblePane: String)] = []
             for item in sessionsToCheck {
@@ -1383,6 +1747,8 @@ final class AppModel {
             let codexPaneChecks = codexPaneOut
             let historyChanged = histChanged
             let historyModified = histMod
+            let didChangeLogs = logsChanged
+            let nextLogsSignature = logsSig
             let didChangeAgents = agentsChanged
             let newCustomAgents = loadedCustomAgents
             let newCustomErrors = loadedCustomErrors
@@ -1405,6 +1771,11 @@ final class AppModel {
                    self.task(self.openedTaskID)?.directory.appendingPathComponent(TaskHistory.fileName) == openedHistoryURL {
                     self.openedHistoryModified = historyModified
                     self.historyVersion += 1
+                }
+                if didChangeLogs, let openedLogsURL,
+                   self.task(self.openedTaskID)?.directory.appendingPathComponent("logs", isDirectory: true) == openedLogsURL {
+                    self.openedLogsSignature = nextLogsSignature
+                    self.taskLogsVersion += 1
                 }
                 let capturedPanes = Dictionary(uniqueKeysWithValues: codexPaneChecks.map { ($0.id, $0.visiblePane) })
                 for entry in changedLogs {
@@ -1691,12 +2062,17 @@ final class AppModel {
         reconcileTimer = nil
         usage.stop()
         flushTaskSaves()
+        cleanupStagedDraft(newTaskDraft?.stagedAttachmentsDir)
         saveSidebarCollapseNow()
         saveTask?.cancel()
         customAgentVersionTask?.cancel()
         customAgentVersionTask = nil
         for task in codexPermissionChecks.values { task.cancel() }
         codexPermissionChecks.removeAll()
+        for task in terminalTitleChecks.values { task.cancel() }
+        terminalTitleChecks.removeAll()
+        terminalDirectoryRefresh?.cancel()
+        terminalDirectoryRefresh = nil
         for task in pendingArchiveTasks.values { task.cancel() }
         pendingArchiveTasks.removeAll()
         for record in state.sessions where record.taskID == nil && !record.isTerminal && record.archivesNoTask {
@@ -1708,6 +2084,8 @@ final class AppModel {
             archiveSession(record, captureTranscript: captureTranscript, synchronous: true, forceModelUpdate: true)
         }
         saveNow()
+        let keepPorts = Set(state.sessions.filter { !$0.exited }.compactMap { $0.seatbeltProfile?.port })
+        tunnels.shutdown(keepPorts: keepPorts)
         hookServer?.stop()
     }
 }

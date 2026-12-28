@@ -102,6 +102,7 @@ enum DebugScript {
 
     static func keyCode(_ key: String) -> UInt16 {
         let codes: [String: UInt16] = ["a": 0, "s": 1, "f": 3, "j": 38, "k": 40, "z": 6, "x": 7, "c": 8, "v": 9, "r": 15, "e": 14, "\r": 36, "\u{1b}": 53, "\u{7f}": 51,
+                                      "1": 18, "2": 19, "3": 20, "4": 21,
                                       "t": 17, "w": 13, ".": 47, "[": 33, "\u{F700}": 126, "\u{F701}": 125]
         return codes[key.lowercased()] ?? 0
     }
@@ -137,6 +138,12 @@ enum DebugScript {
             model.section = section
             if let doc = step["doc"] as? String { model.docsPath = doc }
             log("section \(section.rawValue)")
+        }
+        if let index = step["builtInAgent"] as? Int, model.installedBuiltIns.indices.contains(index) {
+            model.selectedAgentID = AppModel.builtInSelectionKey(model.installedBuiltIns[index].agentID)
+        }
+        if let index = step["customAgent"] as? Int, model.customAgents.indices.contains(index) {
+            model.selectedAgentID = AppModel.customSelectionKey(model.customAgents[index].fileURL)
         }
         if let index = step["terminal"] as? Int, index >= 0, index < model.state.projects.count {
             let axis: SplitAxis? = switch step["split"] as? String {
@@ -279,6 +286,17 @@ enum DebugScript {
             let prefix = (flags.contains(.control) ? "⌃" : "") + (flags.contains(.option) ? "⌥" : "")
                 + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "")
             log("key \(prefix)\(key) → first responder \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")")
+        }
+        if let point = step["stripClick"] as? [Double], point.count >= 2, let window = model.mainWindow {
+            let types: [NSEvent.EventType] = point.count == 3 ? [.leftMouseDown, .leftMouseDragged, .leftMouseUp] : [.leftMouseDown, .leftMouseUp]
+            for type in types {
+                let x = type == .leftMouseDown || point.count == 2 ? point[0] : point[2]
+                let location = NSPoint(x: x, y: window.frame.height - point[1])
+                if let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                    NSApp.postEvent(event, atStart: false)
+                }
+            }
         }
         if let point = step["rightClick"] as? [Double], point.count == 2, let window = model.mainWindow {
             if menuObserver == nil {

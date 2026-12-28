@@ -64,6 +64,11 @@ public struct Git: Sendable {
     public func isIgnored(_ path: String, repo: String) -> Bool {
         (try? git(["check-ignore", "-q", path], in: repo))?.ok ?? false
     }
+
+    public func hasTrackedFiles(in path: String, repo: String) -> Bool {
+        guard let r = try? git(["ls-files", "--", path], in: repo), r.ok else { return false }
+        return !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 }
 
 public struct TaskCommitPreview: Sendable {

@@ -33,6 +33,7 @@ enum DocsRendererResources {
 final class ArtelResourceHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "artel-res"
     var root: URL?
+    var fallbackRoot: URL?
 
     private let lock = NSLock()
     private var activeTasks: Set<ObjectIdentifier> = []
@@ -48,15 +49,19 @@ final class ArtelResourceHandler: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         guard let url = task.request.url else { return }
         let path = (url.path.removingPercentEncoding ?? url.path).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        var file: URL?
+        var candidates: [URL] = []
         if path.hasPrefix("app/") {
-            file = DocsRendererResources.file(String(path.dropFirst(4)))
+            if let f = DocsRendererResources.file(String(path.dropFirst(4))) { candidates.append(f) }
         } else if path.hasPrefix("ext/excalidraw/") {
-            file = DocsRendererResources.contained(String(path.dropFirst("ext/excalidraw/".count)), in: ExcalidrawAddon.directory)
-        } else if path.hasPrefix("root/"), let root {
-            file = DocsRendererResources.contained(String(path.dropFirst(5)), in: root)
+            if let f = DocsRendererResources.contained(String(path.dropFirst("ext/excalidraw/".count)), in: ExcalidrawAddon.directory) {
+                candidates.append(f)
+            }
+        } else if path.hasPrefix("root/") {
+            let rel = String(path.dropFirst(5))
+            if let root, let f = DocsRendererResources.contained(rel, in: root) { candidates.append(f) }
+            if let fallbackRoot, let f = DocsRendererResources.contained(rel, in: fallbackRoot) { candidates.append(f) }
         }
-        guard let file else {
+        guard !candidates.isEmpty else {
             let response = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: [:])!
             task.didReceive(response)
             task.didFinish()
@@ -68,11 +73,12 @@ final class ArtelResourceHandler: NSObject, WKURLSchemeHandler {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self, self.isActive(taskID) else { return }
-            let data = try? Data(contentsOf: file)
+            let resolved = candidates.first { FileManager.default.fileExists(atPath: $0.path) } ?? candidates[0]
+            let data = try? Data(contentsOf: resolved)
             guard self.isActive(taskID) else { return }
             let mimeType: String?
             if data != nil {
-                let ext = file.pathExtension
+                let ext = resolved.pathExtension
                 mimeType = ext == "js" ? "text/javascript" : ext == "css" ? "text/css"
                     : UTType(filenameExtension: ext)?.preferredMIMEType
                     ?? (ext == "excalidraw" ? "application/json" : "application/octet-stream")
@@ -123,6 +129,7 @@ struct MarkdownRenderOptions: Equatable {
 struct MarkdownWebView: NSViewRepresentable {
     var options: MarkdownRenderOptions
     var root: URL?
+    var fallbackRoot: URL? = nil
     var documentID: String
     var onLink: (String) -> Void
     var onSelection: ((PreviewSelection?) -> Void)?
@@ -169,7 +176,7 @@ struct MarkdownWebView: NSViewRepresentable {
             guard ready else { pending = (options, id); return }
             let fonts = AppFonts.shared.settings
             let sameDocument = rendered?.1 == id
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "markdown": options.markdown,
                 "lineOffset": options.lineOffset,
                 "title": options.title as Any,
@@ -184,6 +191,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 "keepScroll": sameDocument && options.highlight == nil && options.anchor == nil,
                 "excalidrawModule": ExcalidrawAddon.shared.isInstalled ? "artel-res://local/ext/excalidraw/entry.js" : NSNull(),
             ]
+            if rendered == nil { payload["theme"] = MarkdownWebView.previewStyle }
             pending = nil
             rendered = (options, id)
             guard let data = try? JSONSerialization.data(withJSONObject: payload),
@@ -211,6 +219,7 @@ struct MarkdownWebView: NSViewRepresentable {
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             ready = false
             pending = rendered
+            rendered = nil
             webView.load(URLRequest(url: MarkdownWebView.pageURL))
         }
     }
@@ -243,6 +252,25 @@ struct MarkdownWebView: NSViewRepresentable {
         proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 160))
     }
 
+    private static let previewStyle: [String: String] = {
+        func css(_ color: Color, _ scheme: ColorScheme) -> String {
+            var environment = EnvironmentValues()
+            environment.colorScheme = scheme
+            let value = color.resolve(in: environment)
+            let channels = [value.red, value.green, value.blue].map { String(Int(($0 * 255).rounded())) }
+            return "rgb(\(channels.joined(separator: " ")) / \(value.opacity))"
+        }
+        let colors = [
+            "fg": ArtelTheme.controlText, "fg-muted": ArtelTheme.muted, "border": ArtelTheme.hairlineStrong,
+            "code-bg": ArtelTheme.selection, "link": ArtelTheme.accent, "tip": ArtelTheme.emerald,
+            "info": ArtelTheme.sky, "warning": ArtelTheme.amber, "danger": ArtelTheme.crimson, "important": ArtelTheme.violet
+        ]
+        var variables = colors.mapValues { "light-dark(\(css($0, .light)), \(css($0, .dark)))" }
+        variables["gutter"] = "\(WindowMetrics.documentInset)px"
+        variables["radius"] = "\(WindowMetrics.radius)px"
+        return variables
+    }()
+
     static func currentFontsKey() -> String {
         let fonts = AppFonts.shared.settings
         return "\(fonts.preview.family ?? "")\(fonts.preview.size)\(fonts.code.family ?? "")|\(ExcalidrawAddon.shared.revision)"
@@ -259,6 +287,7 @@ struct MarkdownWebView: NSViewRepresentable {
         web.setValue(false, forKey: "drawsBackground")
         web.allowsMagnification = true
         context.coordinator.handler.root = root
+        context.coordinator.handler.fallbackRoot = fallbackRoot
         context.coordinator.fontsKey = Self.currentFontsKey()
         if DocsRendererResources.isAvailable {
             web.load(URLRequest(url: Self.pageURL))
@@ -273,6 +302,7 @@ struct MarkdownWebView: NSViewRepresentable {
         let c = context.coordinator
         c.parent = self
         c.handler.root = root
+        c.handler.fallbackRoot = fallbackRoot
         let fontsKey = Self.currentFontsKey()
         let last = c.pending ?? c.rendered
         if last?.0 != options || last?.1 != documentID || c.fontsKey != fontsKey {

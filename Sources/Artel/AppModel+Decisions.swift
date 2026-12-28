@@ -26,7 +26,12 @@ extension AppModel {
     }
 
     func handleTerminalReturn(_ sessionID: String) {
-        guard let record = record(sessionID), status(sessionID).activity == .waitingPermission else { return }
+        guard let record = record(sessionID) else { return }
+        if record.isTerminal {
+            refreshTerminalHeaderAfterReturn(record)
+            return
+        }
+        guard status(sessionID).activity == .waitingPermission else { return }
         if usesCodexHooks(record) {
             scheduleCodexPermissionCheck(for: sessionID, delays: [.milliseconds(150), .milliseconds(450)])
         } else {
@@ -124,6 +129,23 @@ extension AppModel {
         updateBadge()
     }
 
+    func diffFeedbackBlocker(for session: SessionRecord) -> String? {
+        if pendingNetworkSessions.contains(session.id) || usesPreviousNetwork(session) {
+            return "Session “\(session.name)” is waiting for network setup."
+        }
+        let activity = sessionActivitySnapshot(session.id).activity
+        switch activity {
+        case .ready, .idle, .waitingInput:
+            return nil
+        case .waitingPermission:
+            return "Session “\(session.name)” is waiting for permission. Resolve the prompt in the session first."
+        case .working, .starting:
+            return "Session “\(session.name)” is currently busy (\(activity.title)). Wait for it to finish before sending feedback."
+        case .exited, .error:
+            return "Session “\(session.name)” is not ready (\(activity.title))."
+        }
+    }
+
     func sendDiffFeedback(file: String, comment: String, task: ArtelTask) {
         let trimmed = comment.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -131,9 +153,25 @@ extension AppModel {
             errorMessage = "No active session is running for \(task.taskID)."
             return
         }
+        if let blocker = diffFeedbackBlocker(for: session) {
+            errorMessage = blocker
+            return
+        }
+        guard let tmux else {
+            errorMessage = "tmux is not available."
+            return
+        }
         let message = "Regarding @\(file):\n\(trimmed)"
-        sendQuickReply(message, to: session.id)
-        focus(session.id)
+        let name = session.tmuxName
+        let sessionID = session.id
+        Task { [weak self] in
+            do {
+                try await tmux.pasteAsync(message, into: name, submit: true)
+                self?.focus(sessionID)
+            } catch {
+                self?.errorMessage = "Couldn't send feedback to the session: \(error.localizedDescription)"
+            }
+        }
     }
 
     func refreshContextUsage(for record: SessionRecord) {

@@ -254,8 +254,9 @@ func tomlHookCommand(_ binary: String) -> String {
 }
 
 public enum CodingAgents {
-    public static let all: [any CodingAgent] = [ClaudeCodeAgent(), KimiCodeAgent(), CodexAgent()]
+    public static let all: [any CodingAgent] = [ClaudeCodeAgent(), KimiCodeAgent(), CodexAgent(), AntigravityAgent(), GeminiAgent()]
     public static let builtInIDs: Set<String> = Set(all.map(\.agentID))
+    public static let legacyStandaloneIDs: Set<String> = [AntigravityAgent.id, GeminiAgent.id]
 
     public static func agent(forID id: String?) -> any CodingAgent {
         let wanted = id ?? ClaudeCodeAgent.id
@@ -264,6 +265,9 @@ public enum CodingAgents {
 
     public static func find(id: String?, custom: [CustomAgent]) -> (any CodingAgent)? {
         guard let wanted = id, !wanted.isEmpty else { return all.first }
+        if legacyStandaloneIDs.contains(wanted), let existing = custom.first(where: { $0.agentID == wanted }) {
+            return existing
+        }
         if let builtIn = all.first(where: { $0.agentID == wanted }) { return builtIn }
         return custom.first { $0.agentID == wanted }
     }

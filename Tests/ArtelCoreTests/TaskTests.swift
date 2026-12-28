@@ -18,12 +18,37 @@ private func tempDir() throws -> URL {
                          worktree: "/Users/me/.artel/worktrees/p/ARTEL-12", sessions: ["s1"],
                          created: Date(timeIntervalSince1970: 1_700_000_000), updated: Date(timeIntervalSince1970: 1_700_000_100),
                          body: "\n## Что сделать\nФорму.\n", extraFrontmatter: ["custom: 1"])
-        let text = TaskFile.serialize(t, projectName: "artel")
-        #expect(text.hasPrefix("---\nid: ARTEL-12\n"))
-        #expect(text.contains("project: artel\n"))
-        let back = try #require(TaskFile.parse(text, projectID: pid, directory: dir))
+        let portable = TaskFile.serialize(t, projectName: "artel")
+        #expect(portable.hasPrefix("---\nid: ARTEL-12\n"))
+        #expect(portable.contains("project: artel\n"))
+        #expect(!portable.contains("worktree:") && !portable.contains("sessions:") && !portable.contains("branch:"))
+        let parsedPortable = try #require(TaskFile.parse(portable, projectID: pid, directory: dir))
+        #expect(parsedPortable.taskID == t.taskID && parsedPortable.title == t.title && parsedPortable.body == t.body)
+        #expect(parsedPortable.worktree == nil && parsedPortable.branch == nil && parsedPortable.sessions.isEmpty)
+        #expect(!portable.contains("priority") && !portable.contains("review") && !portable.contains("iteration"))
+
+        let withRuntime = TaskFile.serialize(t, projectName: "artel", includeRuntime: true)
+        let back = try #require(TaskFile.parse(withRuntime, projectID: pid, directory: dir))
         #expect(back == t)
-        #expect(!text.contains("priority") && !text.contains("review") && !text.contains("iteration"))
+    }
+
+    @Test func mergePreservesLocalRuntimeWhenDiskOmitsIt() {
+        let base = ArtelTask(projectID: pid, directory: dir, taskID: "ADEL-1", title: "Old",
+                             branch: "artel/ADEL-1-old", worktree: "/wt/1", sessions: ["s1"], body: "a")
+        var local = base
+        local.status = .inProgress
+        var disk = ArtelTask(projectID: pid, directory: dir, taskID: "ADEL-1", title: "New", body: "edited externally")
+        disk.updated = base.updated.addingTimeInterval(10)
+        let merged = ArtelTask.merged(local: local, base: base, disk: disk)
+        #expect(merged.title == "New" && merged.body == "edited externally")
+        #expect(merged.status == .inProgress)
+        #expect(merged.worktree == "/wt/1" && merged.branch == "artel/ADEL-1-old" && merged.sessions == ["s1"])
+
+        var cleared = base
+        cleared.worktree = nil
+        cleared.branch = nil
+        let mergedCleared = ArtelTask.merged(local: cleared, base: base, disk: disk)
+        #expect(mergedCleared.worktree == nil && mergedCleared.branch == nil)
     }
 
     @Test func legacyWorkflowFieldsAreDroppedAndStatusesMapped() throws {
@@ -79,6 +104,35 @@ private func tempDir() throws -> URL {
         #expect(TaskFile.parse("# просто текст", projectID: pid, directory: dir) == nil)
         #expect(TaskFile.parse("---\ntitle: x\n---\n", projectID: pid, directory: dir) == nil)
     }
+
+    @Test func fractionalSecondDatesAndPortableEquality() throws {
+        let text = """
+        ---
+        id: ADEL-7
+        title: Timestamps
+        status: new
+        created: 2026-12-27T18:00:00.250Z
+        updated: 2026-12-27T18:05:00.500Z
+        ---
+        Body
+        """
+        let parsed = try #require(TaskFile.parse(text, projectID: pid, directory: dir))
+        #expect(abs(parsed.created.timeIntervalSince1970 - 1_798_394_400.25) < 0.01)
+        #expect(abs(parsed.updated.timeIntervalSince1970 - 1_798_394_700.50) < 0.01)
+        #expect(TaskFile.parseDate("2026-12-27T21:00:00+03:00") == Date(timeIntervalSince1970: 1_798_394_400))
+        #expect(TaskFile.parseDate("2026-02-29T10:00:00Z") == nil)
+        #expect(TaskFile.formatDate(Date(timeIntervalSince1970: 1_798_394_400)) == "2026-12-27T18:00:00Z")
+
+        var withRuntime = parsed
+        withRuntime.branch = "artel/ADEL-7-timestamps"
+        withRuntime.worktree = "/tmp/wt"
+        withRuntime.sessions = ["s1"]
+        #expect(parsed.portableEqual(to: withRuntime))
+
+        var edited = parsed
+        edited.model = "opus"
+        #expect(!parsed.portableEqual(to: edited))
+    }
 }
 
 @Suite struct TaskStoreTests {
@@ -112,13 +166,20 @@ private func tempDir() throws -> URL {
         #expect(b.taskID == "OPS-2")
         let loaded = TaskStore.load(project).sorted { $0.taskID < $1.taskID }
         #expect(loaded.map(\.taskID) == ["ADEL-1", "OPS-2"])
-        #expect(loaded[0].body.contains("## Acceptance criteria"))
-        let ignore = try String(contentsOf: root.appendingPathComponent(".artel/.gitignore"), encoding: .utf8)
-        #expect(ignore.contains("tasks/*/logs/"))
+        #expect(loaded[0].body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(ArtelTask.structuredBodyTemplate.contains("## Acceptance criteria"))
+        let defaultIgnore = try String(contentsOf: root.appendingPathComponent(".artel/.gitignore"), encoding: .utf8)
+        #expect(defaultIgnore == "*\n")
+        project.storeArtelInGit = true
+        try TaskStore.syncArtelGitignore(project)
+        let trackedIgnore = try String(contentsOf: root.appendingPathComponent(".artel/.gitignore"), encoding: .utf8)
+        #expect(trackedIgnore.contains("tasks/*/logs/"))
+        #expect(trackedIgnore.contains("no-task/"))
+        #expect(!trackedIgnore.split(whereSeparator: \.isNewline).contains("*"))
         #expect(TaskStore.fingerprint(project).count == 2)
     }
 
-    @Test func referencesForDroppedFiles() throws {
+    @Test func referencesForDroppedFilesAndPastedImages() throws {
         let root = try tempDir()
         let outside = try tempDir()
         defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: outside) }
@@ -133,9 +194,34 @@ private func tempDir() throws -> URL {
         try Data([1, 2, 3]).write(to: shot)
         let ref1 = try TaskStore.reference(for: shot, project: project, task: task)
         let ref2 = try TaskStore.reference(for: shot, project: project, task: task)
-        #expect(ref1.hasPrefix("![shot.png](attachments/shot.png) @/"))
-        #expect(ref2.hasPrefix("![shot-2.png](attachments/shot-2.png)"))
+        #expect(ref1 == "![shot.png](attachments/shot.png)")
+        #expect(ref2 == "![shot-2.png](attachments/shot-2.png)")
         #expect(FileManager.default.fileExists(atPath: task.attachmentsDir.appendingPathComponent("shot-2.png").path))
+
+        let pasted = try TaskStore.attachImage(Data([0x89, 0x50, 0x4E, 0x47]), name: "clip.png", to: task)
+        #expect(pasted == "![clip.png](attachments/clip.png)")
+        #expect(FileManager.default.fileExists(atPath: task.attachmentsDir.appendingPathComponent("clip.png").path))
+    }
+
+    @Test func readsEventsLogFilesAndTrashesTask() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = Project(name: "p", path: root.path)
+        let task = try TaskStore.create(project: project, title: "Inspect logs", existing: [])
+        let logs = task.directory.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let event = HookEvent(artelSessionID: "s1", timestamp: Date(timeIntervalSince1970: 2_000),
+                              name: "Stop", lastAssistantMessage: "Done!")
+        var data = try JSONEncoder.artel.encode(event)
+        data.append(0x0A)
+        try data.write(to: logs.appendingPathComponent("s1-events.jsonl"))
+        try "transcript".write(to: logs.appendingPathComponent("s1-transcript.log"), atomically: true, encoding: .utf8)
+
+        #expect(TaskStore.events(for: task).map(\.lastAssistantMessage) == ["Done!"])
+        #expect(TaskStore.logFiles(for: task).map(\.lastPathComponent) == ["s1-events.jsonl", "s1-transcript.log"])
+
+        try TaskStore.trash(task)
+        #expect(!FileManager.default.fileExists(atPath: task.directory.path))
     }
 
     @Test func captureLogsClonesAndUpdatesAtomically() throws {
@@ -154,6 +240,119 @@ private func tempDir() throws -> URL {
         try "line1\nline2\nline3\n".write(to: source, atomically: true, encoding: .utf8)
         try TaskStore.captureLogs(sessionID: "s1", in: taskDir, transcript: source)
         #expect(try String(contentsOf: target, encoding: .utf8) == "line1\nline2\nline3\n")
+    }
+
+    @Test func hyphenatedPrefixNumbering() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = Project(name: "p", path: root.path, taskPrefix: "MY-APP")
+        let first = try TaskStore.create(project: project, title: "Init", existing: [])
+        #expect(first.taskID == "MY-APP-1")
+        let second = try TaskStore.create(project: project, title: "Next", existing: [first])
+        #expect(second.taskID == "MY-APP-2")
+        #expect(TaskStore.nextTaskID(project, existing: []) == "MY-APP-3")
+    }
+
+    @Test func syncArtelGitignoreHandlesCRLFAndCustomLines() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var project = Project(name: "p", path: root.path, storeArtelInGit: false)
+        try TaskStore.ensureArtelDir(project)
+        let ignore = root.appendingPathComponent(".artel/.gitignore")
+        try "*\r\nlocal-cache/\r\n".write(to: ignore, atomically: true, encoding: .utf8)
+
+        project.storeArtelInGit = true
+        try TaskStore.syncArtelGitignore(project)
+        let onLines = try String(contentsOf: ignore, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(!onLines.contains("*"))
+        #expect(onLines.contains("local-cache/"))
+        #expect(onLines.contains("tasks/*/logs/"))
+        #expect(onLines.contains("no-task/"))
+
+        project.storeArtelInGit = false
+        try TaskStore.syncArtelGitignore(project)
+        let offLines = try String(contentsOf: ignore, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        #expect(offLines == ["*", "local-cache/"])
+    }
+
+    @Test func encodedAttachmentLinksAndRemoval() throws {
+        let root = try tempDir()
+        let outside = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root); try? FileManager.default.removeItem(at: outside) }
+        let project = Project(name: "p", path: root.path)
+        let task = try TaskStore.create(project: project, title: "Links", existing: [])
+        let img = outside.appendingPathComponent("my shot (1).png")
+        let pdf = outside.appendingPathComponent("spec (v2).pdf")
+        try Data([1, 2, 3]).write(to: img)
+        try Data([4, 5, 6]).write(to: pdf)
+
+        let imgLink = try TaskStore.attach(img, to: task)
+        let pdfLink = try TaskStore.attach(pdf, to: task)
+        #expect(imgLink == "![my shot (1).png](attachments/my%20shot%20%281%29.png)")
+        #expect(pdfLink == "[spec (v2).pdf](attachments/spec%20%28v2%29.pdf)")
+
+        let body = "Intro\n\n\(imgLink)\n\n[spec (v2).pdf](attachments/spec (v2).pdf)\n\nOutro"
+        let afterImg = TaskStore.removeAttachmentLinks(named: "my shot (1).png", in: body)
+        #expect(!afterImg.contains("my shot (1).png"))
+        #expect(!afterImg.contains("\n\n\n"))
+        let afterPdf = TaskStore.removeAttachmentLinks(named: "spec (v2).pdf", in: afterImg)
+        #expect(!afterPdf.contains("spec (v2).pdf"))
+        #expect(afterPdf.contains("Intro") && afterPdf.contains("Outro"))
+    }
+
+    @Test func referenceRespectsArtelBoundaryAndSymlinks() throws {
+        let base = try tempDir()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let fm = FileManager.default
+        let realRoot = base.appendingPathComponent("real", isDirectory: true)
+        let linkRoot = base.appendingPathComponent("link", isDirectory: true)
+        try fm.createDirectory(at: realRoot.appendingPathComponent(".artel-docs"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: linkRoot, withDestinationURL: realRoot)
+        let project = Project(name: "p", path: linkRoot.path)
+        let task = try TaskStore.create(project: project, title: "Boundary", existing: [])
+
+        let sibling = realRoot.appendingPathComponent(".artel-docs/guide.md")
+        try "guide".write(to: sibling, atomically: true, encoding: .utf8)
+        #expect(try TaskStore.reference(for: sibling, project: project, task: task) == "@.artel-docs/guide.md")
+
+        let insideArtel = realRoot.appendingPathComponent(".artel/secret.txt")
+        try "secret".write(to: insideArtel, atomically: true, encoding: .utf8)
+        let ref = try TaskStore.reference(for: insideArtel, project: project, task: task)
+        #expect(ref == "[secret.txt](attachments/secret.txt)")
+    }
+
+    @Test func eventsOrderIsDeterministicAcrossFilesAndTies() throws {
+        let root = try tempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = Project(name: "p", path: root.path)
+        let task = try TaskStore.create(project: project, title: "Order", existing: [])
+        let logs = task.directory.appendingPathComponent("logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+
+        let ts = Date(timeIntervalSince1970: 5_000)
+        func writeLines(_ events: [HookEvent], name: String) throws {
+            var data = Data()
+            for ev in events {
+                data.append(try JSONEncoder.artel.encode(ev))
+                data.append(0x0A)
+            }
+            try data.write(to: logs.appendingPathComponent(name))
+        }
+        try writeLines([
+            HookEvent(artelSessionID: "b", timestamp: ts, name: "Stop", lastAssistantMessage: "b1"),
+            HookEvent(artelSessionID: "b", timestamp: ts, name: "Stop", lastAssistantMessage: "b2"),
+        ], name: "b-events.jsonl")
+        try writeLines([
+            HookEvent(artelSessionID: "a", timestamp: ts, name: "Stop", lastAssistantMessage: "a1"),
+            HookEvent(artelSessionID: "a", timestamp: ts.addingTimeInterval(1), name: "Stop", lastAssistantMessage: "a2"),
+        ], name: "a-events.jsonl")
+
+        let messages = TaskStore.events(for: task).compactMap(\.lastAssistantMessage)
+        #expect(messages == ["a1", "b1", "b2", "a2"])
     }
 }
 
@@ -175,9 +374,10 @@ private func tempDir() throws -> URL {
         let repo = try makeRepo()
         let wt = try tempDir().appendingPathComponent("wt/ARTEL-1")
         defer { try? FileManager.default.removeItem(at: repo) }
-        let project = Project(name: "p", path: repo.path)
+        let project = Project(name: "p", path: repo.path, storeArtelInGit: true)
         _ = try TaskStore.create(project: project, title: "T", existing: [])
         try git.commitArtel(repo: repo.path, taskDir: ".artel", message: "artel: tasks")
+        #expect(git.hasTrackedFiles(in: ".artel", repo: repo.path))
         #expect(git.artelChanges(repo: repo.path, taskDir: ".artel").isEmpty)
 
         try git.ensureWorktree(repo: repo.path, path: wt.path, branch: "artel/ARTEL-1-t", base: "main", taskDir: ".artel")
@@ -229,13 +429,24 @@ private func tempDir() throws -> URL {
         defer { try? FileManager.default.removeItem(at: repo) }
         try "changed".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         _ = try git.git(["add", "a.txt"], in: repo.path)
-        let project = Project(name: "p", path: repo.path)
+        let project = Project(name: "p", path: repo.path, storeArtelInGit: true)
         _ = try TaskStore.create(project: project, title: "T", existing: [])
         #expect(!git.artelChanges(repo: repo.path, taskDir: ".artel").isEmpty)
         try git.commitArtel(repo: repo.path, taskDir: ".artel", message: "artel: ARTEL-1 created")
         #expect(git.artelChanges(repo: repo.path, taskDir: ".artel").isEmpty)
         let staged = try git.git(["diff", "--cached", "--name-only"], in: repo.path).stdout
         #expect(staged.trimmingCharacters(in: .whitespacesAndNewlines) == "a.txt")
+    }
+
+    @Test func defaultStoreArtelInGitFalseLeavesRepoClean() throws {
+        let repo = try makeRepo()
+        defer { try? FileManager.default.removeItem(at: repo) }
+        let project = Project(name: "p", path: repo.path)
+        #expect(!project.storeArtelInGit)
+        _ = try TaskStore.create(project: project, title: "T", existing: [])
+        let status = try git.git(["status", "--porcelain"], in: repo.path).stdout
+        #expect(status.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #expect(!git.hasTrackedFiles(in: ".artel", repo: repo.path))
     }
 
     @Test func emptyRepoGivesClearError() throws {

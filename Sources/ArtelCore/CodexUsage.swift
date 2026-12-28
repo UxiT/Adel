@@ -57,11 +57,15 @@ public struct CodexUsage: Sendable {
     }
 
     public static func read(executable: String, environment: [String: String],
-                            timeout: TimeInterval = 20) throws -> CodexUsage {
+                            timeout: TimeInterval = 20, profile: SeatbeltProfile? = nil) throws -> CodexUsage {
+        try profile?.verify()
+        try Task.checkCancellation()
+        let command = [executable, "app-server"]
+        let launch = try profile?.restricted(command) ?? command
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["app-server"]
-        process.environment = environment
+        process.executableURL = URL(fileURLWithPath: launch[0])
+        process.arguments = Array(launch.dropFirst())
+        process.environment = profile?.environment(environment) ?? environment
         process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
         let input = Pipe(), output = Pipe()
         process.standardInput = input
@@ -89,6 +93,7 @@ public struct CodexUsage: Sendable {
         var chunk = [UInt8](repeating: 0, count: 8192)
         func reply(to id: Int) throws -> [String: Any] {
             while true {
+                try Task.checkCancellation()
                 while let end = buffer.firstIndex(of: 0x0a) {
                     let line = buffer[..<end]
                     buffer.removeSubrange(...end)
@@ -105,9 +110,9 @@ public struct CodexUsage: Sendable {
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
                 guard remaining > 0 else { throw Failure.timedOut }
                 var fd = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                let ready = poll(&fd, 1, Int32(min(remaining * 1000, Double(Int32.max))))
+                let ready = poll(&fd, 1, Int32(min(remaining * 1000, 200)))
                 if ready < 0 && errno == EINTR { continue }
-                if ready == 0 { throw Failure.timedOut }
+                if ready == 0 { continue }
                 guard ready > 0 else { throw Failure.unavailable }
                 let count = Darwin.read(fd.fd, &chunk, chunk.count)
                 if count < 0 && errno == EINTR { continue }
@@ -125,6 +130,7 @@ public struct CodexUsage: Sendable {
         _ = try reply(to: 1)
         let initialized = #"{"method":"initialized"}"#
         let request = #"{"id":2,"method":"account/rateLimits/read"}"#
+        try Task.checkCancellation()
         try writer.write(contentsOf: Data((initialized + "\n" + request + "\n").utf8))
         return try parseUsage(reply(to: 2))
     }

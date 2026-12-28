@@ -52,4 +52,30 @@ import Testing
         #expect(ProjectDocs.newPath(kind: .context, name: "style.md") == ".claude/rules/style.md")
         #expect(ProjectDocs.newPath(kind: .spec, name: "../x") == nil)
     }
+
+    @Test func linkImportsPreservesImagesCodeAndExistingLinks() {
+        let text = """
+        ![shot.png](attachments/shot.png)
+        ![diagram](docs/arch.png)
+        See [Spec](docs/spec.md), @src/main.swift, and [@docs/arch.md](docs/arch.md).
+        Inline `@src/main.swift` and `[Spec](docs/spec.md)` stay raw.
+        ```swift
+        @src/main.swift
+        [Spec](docs/spec.md)
+        ```
+        ~~~
+        @src/main.swift
+        ~~~
+        """
+        let rewritten = ProjectDocs.linkImports(in: text)
+        #expect(rewritten.contains("![shot.png](attachments/shot.png)"))
+        #expect(rewritten.contains("![diagram](docs/arch.png)"))
+        #expect(rewritten.contains("[Spec](artel-doc:docs/spec.md)"))
+        #expect(rewritten.contains("[@src/main.swift](artel-doc:src/main.swift)"))
+        #expect(rewritten.contains("[@docs/arch.md](artel-doc:docs/arch.md)"))
+        #expect(!rewritten.contains("[[@docs/arch.md]"))
+        #expect(rewritten.contains("Inline `@src/main.swift` and `[Spec](docs/spec.md)` stay raw."))
+        #expect(rewritten.contains("```swift\n@src/main.swift\n[Spec](docs/spec.md)\n```"))
+        #expect(rewritten.contains("~~~\n@src/main.swift\n~~~"))
+    }
 }

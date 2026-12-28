@@ -22,184 +22,138 @@ struct AgentIconView: View {
 
 struct AgentsPanel: View {
     @Environment(AppModel.self) private var model
+    let searchFocused: FocusState<Bool>.Binding
     @State private var search = ""
 
-    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    private func matches(_ text: String...) -> Bool {
-        guard !query.isEmpty else { return true }
-        return text.contains { $0.localizedCaseInsensitiveContains(query) }
-    }
-
-    private var globalAgents: [CustomAgent] {
-        model.customAgents.filter { $0.scope.isGlobal }
-            .filter { matches($0.displayName, $0.id, $0.config.description ?? "", $0.executableName) }
-    }
-
-    private func projectAgents(_ project: Project) -> [CustomAgent] {
-        model.customAgents.filter { $0.scope == .project(project.id) }
-            .filter { matches($0.displayName, $0.id, $0.config.description ?? "", $0.executableName) }
-    }
-
-    private var builtIns: [any CodingAgent] {
-        CodingAgents.all.filter { matches($0.displayName, $0.agentID, $0.executableName) }
+    private func matches(_ query: String, _ text: String...) -> Bool {
+        query.isEmpty || text.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let builtIns = model.installedBuiltIns.filter { matches(query, $0.displayName, $0.agentID, $0.executableName) }
+        let agents = Dictionary(grouping: model.customAgents.filter {
+            matches(query, $0.displayName, $0.id, $0.config.description ?? "", $0.executableName)
+        }, by: \.scope)
+        let globalAgents = agents[.global] ?? []
+        SidebarContent {
             actionsBar
-                .padding(12)
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    sectionHeader("Built-in", count: builtIns.count)
-                    ForEach(builtIns, id: \.agentID) { builtIn in
-                        builtInRow(builtIn)
-                    }
-
-                    sectionHeader("Global Custom", count: globalAgents.count)
-                    if globalAgents.isEmpty {
-                        Text(query.isEmpty ? "No global custom agents yet" : "No matches")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 4)
-                    } else {
-                        ForEach(globalAgents, id: \.fileURL) { agent in
-                            customRow(agent)
-                        }
-                    }
-
-                    ForEach(model.state.projects) { project in
-                        let items = projectAgents(project)
-                        if !items.isEmpty {
-                            sectionHeader(project.name, count: items.count, project: project)
-                            ForEach(items, id: \.fileURL) { agent in
-                                customRow(agent)
-                            }
-                        }
-                    }
-
-                    if !model.customAgentErrors.isEmpty {
-                        sectionHeader("Invalid Files", count: model.customAgentErrors.count)
-                        ForEach(model.customAgentErrors) { err in
-                            errorRow(err)
-                        }
+            SidebarSearchField(placeholder: "Filter Agents", text: $search, focus: searchFocused)
+        } rows: {
+            Button { model.selectedAgentID = nil } label: {
+                SidebarRow(selected: model.selectedAgentID == nil) { _ in
+                    Image(systemName: "point.3.connected.trianglepath.dotted").frame(width: 18)
+                    Text("Agent Board")
+                    Spacer(minLength: 4)
+                    if !model.attentionSessionIDs.isEmpty {
+                        Text("\(model.attentionSessionIDs.count)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(ArtelTheme.crimson)
+                            .accessibilityLabel("Sessions needing attention, \(model.attentionSessionIDs.count)")
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 8)
             }
-        }
-        .onAppear {
-            if model.selectedAgentID == nil, let first = CodingAgents.all.first {
-                model.selectedAgentID = AppModel.builtInSelectionKey(first.agentID)
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(model.selectedAgentID == nil ? .isSelected : [])
+
+            if !builtIns.isEmpty {
+                SidebarSectionHeader(title: "Built-in", count: builtIns.count)
+                ForEach(builtIns, id: \.agentID) { builtIn in
+                    builtInRow(builtIn)
+                }
+            }
+
+            SidebarSectionHeader(title: "Global Custom", count: globalAgents.count)
+            if globalAgents.isEmpty {
+                Text(query.isEmpty ? "No global custom agents yet" : "No matches")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+            } else {
+                ForEach(globalAgents, id: \.fileURL) { agent in
+                    customRow(agent)
+                }
+            }
+
+            ForEach(model.state.projects) { project in
+                if let items = agents[.project(project.id)] {
+                    SidebarSectionHeader(title: project.name, count: items.count, project: project)
+                    ForEach(items, id: \.fileURL) { agent in
+                        customRow(agent)
+                    }
+                }
+            }
+
+            if !model.customAgentErrors.isEmpty {
+                SidebarSectionHeader(title: "Invalid Files", count: model.customAgentErrors.count)
+                ForEach(model.customAgentErrors) { err in
+                    errorRow(err)
+                }
             }
         }
     }
 
     private var actionsBar: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Menu {
-                    Section("Global (~/.artel / App Support)") {
+        SidebarActions {
+            Menu {
+                Section("Global (~/.artel / App Support)") {
+                    ForEach(CustomAgentTemplates.all) { template in
+                        Button(template.title) {
+                            model.createCustomAgent(from: template.config, scope: .global)
+                        }
+                    }
+                    Divider()
+                    Button("Import .toml…") { importToml(scope: .global) }
+                }
+                if let project = model.currentProject ?? model.state.projects.first {
+                    Divider()
+                    Section("Project: \(project.name)") {
                         ForEach(CustomAgentTemplates.all) { template in
                             Button(template.title) {
-                                model.createCustomAgent(from: template.config, scope: .global)
+                                model.createCustomAgent(from: template.config, scope: .project(project.id))
                             }
                         }
                         Divider()
-                        Button("Import .toml…") { importToml(scope: .global) }
+                        Button("Import .toml…") { importToml(scope: .project(project.id)) }
                     }
-                    if let project = model.currentProject ?? model.state.projects.first {
-                        Divider()
-                        Section("Project: \(project.name)") {
-                            ForEach(CustomAgentTemplates.all) { template in
-                                Button(template.title) {
-                                    model.createCustomAgent(from: template.config, scope: .project(project.id))
-                                }
-                            }
-                            Divider()
-                            Button("Import .toml…") { importToml(scope: .project(project.id)) }
-                        }
-                    }
-                } label: {
-                    Label("New Agent", systemImage: "plus")
-                        .fixedSize()
                 }
-                .menuStyle(.button)
-                .buttonStyle(OutlineButtonStyle())
-                .help("Create a custom agent .toml file from a template or import one")
-
-                Spacer(minLength: 4)
-
-                Button {
-                    model.reloadCustomAgents()
-                } label: {
-                    Label("Reload", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(IconButtonStyle())
-                .help("Reload custom agents from disk")
+            } label: {
+                SidebarNewLabel(title: "New Agent")
             }
-
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Filter Agents", text: $search)
-                    .textFieldStyle(.plain)
-                if !search.isEmpty {
-                    Button { search = "" } label: {
-                        Label("Clear", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .help("Create a custom agent .toml file from a template or import one")
+        } actions: {
+            Button { model.reloadCustomAgents() } label: {
+                Label("Reload", systemImage: "arrow.clockwise")
             }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Islands.control))
+            .help("Reload custom agents from disk")
         }
-    }
-
-    private func sectionHeader(_ title: String, count: Int, project: Project? = nil) -> some View {
-        HStack(spacing: 6) {
-            if let project {
-                ProjectBadge(project: project, size: 12)
-            }
-            Text(title)
-            Text("\(count)").monospacedDigit().foregroundStyle(.tertiary)
-            Spacer(minLength: 0)
-        }
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 8)
-        .padding(.top, 10)
-        .padding(.bottom, 3)
     }
 
     private func builtInRow(_ agent: any CodingAgent) -> some View {
         let key = AppModel.builtInSelectionKey(agent.agentID)
         let selected = model.selectedAgentID == key
-        let installed = model.agentPath(for: agent.agentID) != nil
         let enabled = model.state.settings.isAgentEnabled(agent.agentID)
-        return HStack(spacing: 8) {
+        return SidebarRow(selected: selected) { _ in
             Circle()
-                .fill(!enabled ? Color.secondary.opacity(0.4) : installed ? Color.green : Color.orange)
+                .fill(enabled ? ArtelTheme.emerald : Color.secondary.opacity(0.4))
                 .frame(width: 7, height: 7)
+                .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
                 Text(agent.displayName).lineLimit(1)
                     .foregroundStyle(enabled ? Color.primary : Color.secondary)
-                Text(installed ? agent.executableName : "not installed")
+                Text(agent.executableName)
                     .font(.caption2)
-                    .foregroundStyle(installed ? Color.secondary : Color.orange)
+                    .foregroundStyle(.secondary)
             }
+            .padding(.vertical, 6)
             Spacer(minLength: 4)
             if !enabled {
                 Text("off").font(.caption2).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? Islands.selection : .clear))
-        .contentShape(Rectangle())
         .onTapGesture { model.selectedAgentID = key }
     }
 
@@ -214,8 +168,9 @@ struct AgentsPanel: View {
             }
             return agent.executableName
         }()
-        return HStack(spacing: 8) {
+        return SidebarRow(selected: selected) { _ in
             AgentIconView(icon: agent.config.icon ?? "cpu", size: 13)
+                .frame(width: 18)
                 .foregroundStyle(agent.config.enabled ? Color.primary : Color.secondary)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
@@ -224,31 +179,29 @@ struct AgentsPanel: View {
                     if !installed {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(ArtelTheme.amber)
                             .help("Executable '\(agent.executableName)' was not found")
                     } else if model.needsTrustConfirmation(agent) {
                         Image(systemName: "lock.shield")
                             .font(.caption2)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(ArtelTheme.amber)
                             .help("Project agent requires trust confirmation before launch")
                     }
                 }
                 Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
+            .padding(.vertical, 6)
             Spacer(minLength: 4)
             Toggle("", isOn: Binding(
                 get: { agent.config.enabled },
                 set: { model.setCustomAgentEnabled(agent, $0) }
             ))
-            .toggleStyle(.switch)
+            .toggleStyle(WindowCheckboxStyle())
             .controlSize(.mini)
             .labelsHidden()
+            .accessibilityLabel("Enable \(agent.displayName)")
             .help(agent.config.enabled ? "Disable agent" : "Enable agent")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? Islands.selection : .clear))
-        .contentShape(Rectangle())
         .onTapGesture { model.selectedAgentID = key }
         .contextMenu {
             Button("Start Session…") {
@@ -268,18 +221,15 @@ struct AgentsPanel: View {
     private func errorRow(_ err: CustomAgentFileError) -> some View {
         let key = AppModel.errorSelectionKey(err.fileURL)
         let selected = model.selectedAgentID == key
-        return HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        return SidebarRow(selected: selected) { _ in
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(ArtelTheme.amber).frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
                 Text(err.fileURL.lastPathComponent).lineLimit(1)
                 Text(err.message).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
+            .padding(.vertical, 6)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(selected ? Islands.selection : .clear))
-        .contentShape(Rectangle())
         .onTapGesture { model.selectedAgentID = key }
     }
 
@@ -301,18 +251,17 @@ struct AgentsView: View {
 
     var body: some View {
         Group {
-            if let custom = model.customAgent(forSelection: model.selectedAgentID) {
+            if model.selectedAgentID == nil {
+                AgentBoardView()
+            } else if let custom = model.customAgent(forSelection: model.selectedAgentID) {
                 CustomAgentDetailView(agent: custom).id(custom.fileURL.path)
             } else if let err = model.customAgentError(forSelection: model.selectedAgentID) {
                 InvalidAgentFileView(error: err).id(err.fileURL.path)
             } else if let builtIn = model.builtInAgent(forSelection: model.selectedAgentID) {
                 BuiltInAgentDetailView(agent: builtIn).id(builtIn.agentID)
             } else {
-                ContentUnavailableView {
-                    Label("Select an Agent", systemImage: "cpu")
-                } description: {
-                    Text("Configure built-in CLIs or create custom .toml agent profiles and standalone CLI agents.")
-                } actions: {
+                WindowEmptyState(title: "Select an Agent", symbol: "cpu",
+                                 detail: "Configure built-in CLIs or create custom .toml agent profiles and standalone CLI agents.") {
                     Button("New Claude Profile") {
                         model.createCustomAgent(from: CustomAgentTemplates.codeReviewer, scope: .global)
                     }
@@ -331,28 +280,31 @@ private struct BuiltInAgentDetailView: View {
     @Environment(AppModel.self) private var model
     let agent: any CodingAgent
 
-    private var path: String? { model.agentPath(for: agent.agentID) }
+    private var path: String? { model.builtInPath(for: agent.agentID) }
     private var version: String? {
         switch agent.agentID {
         case ClaudeCodeAgent.id: return model.claudeVersion
         case KimiCodeAgent.id: return model.kimiVersion
         case CodexAgent.id: return model.codexVersion
+        case AntigravityAgent.id: return model.agyVersion
+        case GeminiAgent.id: return model.geminiVersion
         default: return nil
         }
     }
 
     var body: some View {
         let enabled = model.state.settings.isAgentEnabled(agent.agentID)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                HStack(spacing: 12) {
-                    Image(systemName: "cpu").font(.title2).foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(agent.displayName).font(.title2.weight(.semibold))
-                        Text("Built-in coding agent · \(agent.executableName)")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                    Spacer()
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "cpu").foregroundStyle(ArtelTheme.muted)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(agent.displayName).font(.headline).lineLimit(1).help(agent.displayName)
+                    Text("Built-in coding agent · \(agent.executableName)")
+                        .font(WindowMetrics.metadata).foregroundStyle(ArtelTheme.muted)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: WindowMetrics.controlSpacing) {
                     Button("Create Custom Profile") {
                         let template = CustomAgentConfig(
                             id: "\(agent.agentID)-profile",
@@ -366,55 +318,61 @@ private struct BuiltInAgentDetailView: View {
                         )
                         model.createCustomAgent(from: template, scope: .global)
                     }
+                    .buttonStyle(WindowButtonStyle())
                     Button("Start Session…") {
                         model.newSessionRequest = NewSessionRequest(projectID: model.currentProject?.id, agentID: agent.agentID)
                     }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(WindowButtonStyle(prominent: true))
                     .disabled(!enabled || path == nil || model.state.projects.isEmpty)
                 }
-
-                Form {
-                    LabeledContent("Status") {
-                        HStack(spacing: 6) {
-                            Image(systemName: path == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
-                                .foregroundStyle(path == nil ? .red : .green)
-                            Text(path ?? "not found").font(.body.monospaced()).textSelection(.enabled)
-                        }
-                    }
-                    if let version, !version.isEmpty {
-                        LabeledContent("Version") {
-                            Text(version).font(.body.monospaced()).textSelection(.enabled)
-                        }
-                    }
-                    Toggle("Enabled", isOn: Binding(
-                        get: { enabled },
-                        set: { model.state.settings.setAgentEnabled(agent.agentID, $0) }
-                    ))
-                    .disabled(enabled && model.state.settings.enabledAgentIDs.count == 1)
-
-                    Picker("Default Model", selection: Binding(
-                        get: { model.state.settings.defaultModels[agent.agentID] ?? nil },
-                        set: { model.state.settings.defaultModels[agent.agentID] = $0 }
-                    )) {
-                        ForEach(agent.models) { m in Text(m.title).tag(m.id) }
-                    }
-                    .disabled(!enabled)
-
-                    LabeledContent("Prompt Delivery") {
-                        Text(agent.promptDelivery == .paste ? "Paste into terminal" : "CLI argument")
-                    }
-                    LabeledContent("Hooks") {
-                        Text(agent.supportsHooks ? "Enabled (artel-hook)" : "None")
-                    }
-                    LabeledContent("Permission Modes") {
-                        Text(agent.permissionModes.joined(separator: ", "))
-                            .font(.caption.monospaced())
+                .fixedSize()
+            }
+            .windowToolbar()
+            Divider()
+            Form {
+                LabeledContent("Status") {
+                    HStack(spacing: 6) {
+                        Image(systemName: path == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(path == nil ? ArtelTheme.crimson : ArtelTheme.emerald)
+                        Text(path ?? "not found").font(.callout.monospaced()).textSelection(.enabled)
+                            .lineLimit(1).truncationMode(.middle).help(path ?? "not found")
                     }
                 }
-                .formStyle(.grouped)
+                if let version, !version.isEmpty {
+                    LabeledContent("Version") {
+                        Text(version).font(.body.monospaced()).textSelection(.enabled)
+                    }
+                }
+                Toggle("Enabled", isOn: Binding(
+                    get: { enabled },
+                    set: { model.state.settings.setAgentEnabled(agent.agentID, $0) }
+                ))
+                .disabled(enabled && model.enabledAgents.count == 1)
+
+                WindowPicker(title: "Default Model", selection: Binding(
+                    get: { model.state.settings.defaultModels[agent.agentID] },
+                    set: { model.state.settings.defaultModels[agent.agentID] = $0 }
+                ), options: agent.models.map { .init(value: $0.id, title: $0.title) }, showsLabel: true)
+                .disabled(!enabled)
+
+                LabeledContent("Network") { AgentNetworkButton(agent: agent) }
+                LabeledContent("Prompt Delivery") {
+                    Text(agent.promptDelivery == .paste ? "Paste into terminal" : "CLI argument")
+                }
+                LabeledContent("Hooks") {
+                    Text(agent.supportsHooks ? "Enabled (artel-hook)" : "None")
+                }
+                if !agent.supportsHooks {
+                    Text("If the tmux process ends, relaunching starts a new conversation.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                LabeledContent("Permission Modes") {
+                    Text(agent.permissionModes.joined(separator: ", "))
+                        .font(.caption.monospaced())
+                }
             }
-            .padding(24)
-            .frame(maxWidth: 820, alignment: .leading)
+            .windowForm()
+            .padding(WindowMetrics.sectionSpacing)
         }
     }
 }
@@ -516,11 +474,11 @@ private struct CustomAgentDetailView: View {
             header
             Divider()
             if let saveError {
-                banner(saveError, color: .red)
+                banner(saveError, color: ArtelTheme.crimson)
             } else if mode == .toml, let err = evaluation.tomlValidationError {
-                banner(err, color: .orange)
+                banner(err, color: ArtelTheme.amber)
             } else if mode == .form, !evaluation.formValidationIssues.isEmpty {
-                banner(evaluation.formValidationIssues.joined(separator: "; "), color: .orange)
+                banner(evaluation.formValidationIssues.joined(separator: "; "), color: ArtelTheme.amber)
             }
             if mode == .form {
                 formEditor(validationIssues: evaluation.formValidationIssues)
@@ -547,18 +505,36 @@ private struct CustomAgentDetailView: View {
     }
 
     private var header: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                identity.frame(idealWidth: 220, maxWidth: .infinity, alignment: .leading)
+                headerActions.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: WindowMetrics.controlSpacing) {
+                identity
+                headerActions
+            }
+            .padding(.vertical, WindowMetrics.controlSpacing)
+        }
+        .windowToolbar()
+    }
+
+    private var identity: some View {
         HStack(spacing: 10) {
             AgentIconView(icon: draft.icon ?? "cpu", size: 18)
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(agent.displayName).font(.headline).lineLimit(1)
+                    Text(agent.displayName).font(.headline).lineLimit(1).help(agent.displayName)
                     if isDirty { UnsavedDot() }
                     Text(scopeLabel)
                         .font(.caption2.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(scopeLabel)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.secondary.opacity(0.16)))
+                        .background(ArtelTheme.selection)
                 }
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([agent.fileURL])
@@ -572,13 +548,12 @@ private struct CustomAgentDetailView: View {
                 .buttonStyle(.plain)
                 .help("Show .toml file in Finder")
             }
-            Spacer(minLength: 8)
-            Picker("Mode", selection: $mode) {
-                ForEach(EditorMode.allCases) { m in Text(m.title).tag(m) }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .fixedSize()
+        }
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: WindowMetrics.controlSpacing) {
+            WindowSegments(selection: $mode, options: EditorMode.allCases.map { ($0, $0.title) }, inline: true)
             .onChange(of: mode) { old, next in
                 if old == .form && next == .toml && formDirty {
                     rawToml = buildConfigFromForm().toToml()
@@ -589,11 +564,12 @@ private struct CustomAgentDetailView: View {
                     formDirty = true
                 }
             }
+            Spacer(minLength: 0)
             Toggle("Enabled", isOn: Binding(
                 get: { agent.config.enabled },
                 set: { model.setCustomAgentEnabled(agent, $0) }
             ))
-            .toggleStyle(.switch)
+            .toggleStyle(WindowCheckboxStyle())
             .controlSize(.small)
             .fixedSize()
             Button("Start Session…") {
@@ -602,7 +578,8 @@ private struct CustomAgentDetailView: View {
                     agentID: agent.id
                 )
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(WindowButtonStyle(prominent: true))
+            .fixedSize()
             .disabled(!agent.config.enabled || model.customAgentPath(for: agent) == nil || model.state.projects.isEmpty)
             Menu {
                 Button("Duplicate") { model.duplicateCustomAgent(agent) }
@@ -612,11 +589,12 @@ private struct CustomAgentDetailView: View {
             } label: {
                 Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
             }
+            .menuStyle(.button)
             .menuIndicator(.hidden)
+            .buttonStyle(IconButtonStyle())
             .fixedSize()
+            .help("More actions")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
     }
 
     private func banner(_ message: String, color: Color) -> some View {
@@ -631,135 +609,123 @@ private struct CustomAgentDetailView: View {
     }
 
     private func formEditor(validationIssues: [String]) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Form {
-                    Section("Identity") {
-                        TextField("Name", text: binding(\.name))
-                        TextField("ID", text: binding(\.id))
-                            .font(.body.monospaced())
-                        TextField("Description", text: optionalBinding(\.description), prompt: Text("Optional summary"))
-                        TextField("Icon", text: optionalBinding(\.icon), prompt: Text("SF Symbol name (e.g. sparkles) or emoji"))
-                    }
-
-                    Section("Engine") {
-                        Picker("Type", selection: $isStandalone) {
-                            Text("Extend Built-in").tag(false)
-                            Text("Standalone CLI").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .onChange(of: isStandalone) { _, standalone in
-                            if standalone {
-                                draft.extends = nil
-                                if (draft.executable ?? "").isEmpty { draft.executable = "" }
-                            } else {
-                                draft.extends = ClaudeCodeAgent.id
-                            }
-                            formDirty = true
-                        }
-
-                        if !isStandalone {
-                            Picker("Base Agent", selection: Binding(
-                                get: { draft.extends ?? ClaudeCodeAgent.id },
-                                set: { draft.extends = $0; formDirty = true }
-                            )) {
-                                ForEach(CodingAgents.all, id: \.agentID) { base in
-                                    Text(base.displayName).tag(base.agentID)
-                                }
-                            }
-                        }
-
-                        TextField("Executable", text: optionalBinding(\.executable),
-                                  prompt: Text(isStandalone ? "e.g. gemini or /opt/homebrew/bin/aider" : "optional override"))
-                            .font(.body.monospaced())
-
-                        TextField("Models", text: $modelsText, prompt: Text("comma-separated, empty to inherit"))
-                            .onChange(of: modelsText) { _, _ in formDirty = true }
-                        TextField("Default Model", text: optionalBinding(\.defaultModel), prompt: Text("optional"))
-                        TextField("Permission Modes", text: $permissionModesText, prompt: Text("comma-separated, empty to inherit"))
-                            .onChange(of: permissionModesText) { _, _ in formDirty = true }
-                        TextField("Default Permission Mode", text: optionalBinding(\.defaultPermissionMode), prompt: Text("optional"))
-                    }
-
-                    Section("Arguments & Behavior") {
-                        if isStandalone {
-                            labeledEditor("Args (one token per line)", text: $argsText,
-                                          hint: "Placeholders: {{model}}, {{permission_mode}}, {{prompt}}, {{cwd}}, {{session_id}}, {{name}}, {{add_dirs}}, {{system_prompt}}")
-                            labeledEditor("Resume Args (one token per line)", text: $resumeArgsText,
-                                          hint: "Optional template when resuming a session (e.g. --resume, {{session_id}})")
-                        }
-                        labeledEditor("Extra Args (one token per line)", text: $extraArgsText,
-                                      hint: isStandalone ? "Appended after args" : "Passed to the base CLI before --add-dir / prompt")
-
-                        Picker("Prompt Delivery", selection: Binding(
-                            get: { draft.promptMode },
-                            set: { draft.promptMode = $0; formDirty = true }
-                        )) {
-                            ForEach(CustomPromptMode.allCases) { m in Text(m.title).tag(m) }
-                        }
-
-                        Picker("Hooks", selection: Binding(
-                            get: { draft.hooks },
-                            set: { draft.hooks = $0; formDirty = true }
-                        )) {
-                            ForEach(CustomHooksMode.allCases) { h in Text(h.title).tag(h) }
-                        }
-                    }
-
-                    Section("System Prompt") {
-                        TextEditor(text: optionalBinding(\.systemPrompt))
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(minHeight: 90)
-                        Text("For Claude profiles, injected via --append-system-prompt. For Kimi/Codex profiles and standalone CLIs without {{system_prompt}} in args, prepended to the first prompt.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Section("Environment Variables") {
-                        ForEach($envEntries) { $entry in
-                            HStack(spacing: 8) {
-                                TextField("KEY", text: $entry.key)
-                                    .font(.body.monospaced())
-                                    .frame(maxWidth: 220)
-                                    .onChange(of: entry.key) { _, _ in formDirty = true }
-                                Text("=").foregroundStyle(.secondary)
-                                TextField("value", text: $entry.value)
-                                    .font(.body.monospaced())
-                                    .onChange(of: entry.value) { _, _ in formDirty = true }
-                                Button {
-                                    envEntries.removeAll { $0.id == entry.id }
-                                    formDirty = true
-                                } label: {
-                                    Image(systemName: "trash").foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        Button {
-                            envEntries.append(EnvEntry(key: "", value: ""))
-                            formDirty = true
-                        } label: {
-                            Label("Add Variable", systemImage: "plus")
-                        }
-                    }
+        VStack(alignment: .leading, spacing: WindowMetrics.controlSpacing) {
+            Form {
+                Section("Identity") {
+                    WindowField("Name", text: binding(\.name))
+                    WindowField("ID", text: binding(\.id))
+                        .font(.body.monospaced())
+                    WindowField("Description", text: optionalBinding(\.description), prompt: Text("Optional summary"))
+                    WindowField("Icon", text: optionalBinding(\.icon), prompt: Text("SF Symbol name (e.g. sparkles) or emoji"))
                 }
-                .formStyle(.grouped)
 
-                if formDirty {
-                    HStack {
-                        Spacer()
-                        Button("Revert") { loadFromDisk(agent) }
-                        Button("Save") { saveForm() }
-                            .keyboardShortcut("s", modifiers: .command)
-                            .buttonStyle(.glassProminent)
-                            .disabled(!validationIssues.isEmpty)
+                Section("Engine") {
+                    LabeledContent("Type") {
+                        WindowSegments(selection: $isStandalone, options: [(false, "Extend Built-in"), (true, "Standalone CLI")])
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 12)
+                    .onChange(of: isStandalone) { _, standalone in
+                        if standalone {
+                            draft.extends = nil
+                            if (draft.executable ?? "").isEmpty { draft.executable = "" }
+                        } else {
+                            draft.extends = ClaudeCodeAgent.id
+                        }
+                        formDirty = true
+                    }
+
+                    if !isStandalone {
+                        WindowPicker(title: "Base Agent", selection: Binding(
+                            get: { draft.extends ?? ClaudeCodeAgent.id },
+                            set: { draft.extends = $0; formDirty = true }
+                        ), options: CodingAgents.all.map { .init(value: $0.agentID, title: $0.displayName) }, showsLabel: true)
+                    }
+
+                    WindowField("Executable", text: optionalBinding(\.executable),
+                              prompt: Text(isStandalone ? "e.g. gemini or /opt/homebrew/bin/aider" : "optional override"))
+                        .font(.body.monospaced())
+
+                    WindowField("Models", text: $modelsText, prompt: Text("comma-separated, empty to inherit"))
+                        .onChange(of: modelsText) { _, _ in formDirty = true }
+                    WindowField("Default Model", text: optionalBinding(\.defaultModel), prompt: Text("optional"))
+                    WindowField("Permission Modes", text: $permissionModesText, prompt: Text("comma-separated, empty to inherit"))
+                        .onChange(of: permissionModesText) { _, _ in formDirty = true }
+                    WindowField("Default Permission Mode", text: optionalBinding(\.defaultPermissionMode), prompt: Text("optional"))
+                }
+
+                Section("Arguments & Behavior") {
+                    if isStandalone {
+                        labeledEditor("Args (one token per line)", text: $argsText,
+                                      hint: "Placeholders: {{model}}, {{permission_mode}}, {{prompt}}, {{cwd}}, {{session_id}}, {{name}}, {{add_dirs}}, {{system_prompt}}")
+                        labeledEditor("Resume Args (one token per line)", text: $resumeArgsText,
+                                      hint: "Optional template when resuming a session (e.g. --resume, {{session_id}})")
+                    }
+                    labeledEditor("Extra Args (one token per line)", text: $extraArgsText,
+                                  hint: isStandalone ? "Appended after args" : "Passed to the base CLI before --add-dir / prompt")
+
+                    WindowPicker(title: "Prompt Delivery", selection: Binding(
+                        get: { draft.promptMode },
+                        set: { draft.promptMode = $0; formDirty = true }
+                    ), options: CustomPromptMode.allCases.map { .init(value: $0, title: $0.title) }, showsLabel: true)
+
+                    WindowPicker(title: "Hooks", selection: Binding(
+                        get: { draft.hooks },
+                        set: { draft.hooks = $0; formDirty = true }
+                    ), options: CustomHooksMode.allCases.map { .init(value: $0, title: $0.title) }, showsLabel: true)
+                }
+
+                Section("System Prompt") {
+                    TextEditor(text: optionalBinding(\.systemPrompt))
+                        .font(.system(size: 12, design: .monospaced))
+                        .frame(minHeight: 90)
+                        .windowEditor()
+                    Text("For Claude profiles, injected via --append-system-prompt. For Kimi/Codex profiles and standalone CLIs without {{system_prompt}} in args, prepended to the first prompt.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Environment Variables") {
+                    ForEach($envEntries) { $entry in
+                        HStack(spacing: 8) {
+                            TextField("KEY", text: $entry.key)
+                                .font(.body.monospaced())
+                                .frame(maxWidth: 220)
+                                .onChange(of: entry.key) { _, _ in formDirty = true }
+                            Text("=").foregroundStyle(.secondary)
+                            TextField("value", text: $entry.value)
+                                .font(.body.monospaced())
+                                .onChange(of: entry.value) { _, _ in formDirty = true }
+                            Button {
+                                envEntries.removeAll { $0.id == entry.id }
+                                formDirty = true
+                            } label: {
+                                Label("Remove Variable", systemImage: "trash")
+                            }
+                            .buttonStyle(IconButtonStyle())
+                            .help("Remove variable")
+                        }
+                    }
+                    Button {
+                        envEntries.append(EnvEntry(key: "", value: ""))
+                        formDirty = true
+                    } label: {
+                        Label("Add Variable", systemImage: "plus")
+                    }
                 }
             }
-            .padding(.bottom, 12)
+            .windowForm()
+
+            if formDirty {
+                HStack {
+                    Spacer()
+                    Button("Revert") { loadFromDisk(agent) }
+                    Button("Save") { saveForm() }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .buttonStyle(WindowButtonStyle(prominent: true))
+                        .disabled(!validationIssues.isEmpty)
+                }
+            }
         }
+        .padding(WindowMetrics.sectionSpacing)
     }
 
     private func labeledEditor(_ title: String, text: Binding<String>, hint: String) -> some View {
@@ -768,7 +734,7 @@ private struct CustomAgentDetailView: View {
             TextEditor(text: text)
                 .font(.system(size: 12, design: .monospaced))
                 .frame(minHeight: 54, maxHeight: 110)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+                .windowEditor()
                 .onChange(of: text.wrappedValue) { _, _ in formDirty = true }
             Text(hint).font(.caption2).foregroundStyle(.secondary)
         }
@@ -786,25 +752,27 @@ private struct CustomAgentDetailView: View {
                 }
             ))
             .font(.system(size: 12.5, design: .monospaced))
+            .scrollContentBackground(.hidden)
             .padding(8)
+            .background(ArtelTheme.surface)
             Divider()
             HStack(spacing: 10) {
                 if let err = validationError {
                     Label(err, systemImage: "xmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(ArtelTheme.crimson)
                         .lineLimit(1)
                 } else {
                     Label("Valid TOML", systemImage: "checkmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(ArtelTheme.emerald)
                 }
                 Spacer()
                 if tomlDirty {
                     Button("Revert") { loadFromDisk(agent) }
                     Button("Save") { saveToml() }
                         .keyboardShortcut("s", modifiers: .command)
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(WindowButtonStyle(prominent: true))
                         .disabled(validationError != nil)
                 }
             }
@@ -824,11 +792,11 @@ private struct CustomAgentDetailView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(resolvedPath == nil ? Color.orange : Color.green)
+                    .fill(resolvedPath == nil ? ArtelTheme.amber : ArtelTheme.emerald)
                     .frame(width: 7, height: 7)
                 Text(resolvedPath ?? "Executable '\(previewAgent.executableName)' not found")
                     .font(.caption.monospaced())
-                    .foregroundStyle(resolvedPath == nil ? Color.orange : Color.secondary)
+                    .foregroundStyle(resolvedPath == nil ? ArtelTheme.amber : Color.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 if let version = model.customAgentVersions[agent.fileURL.path], !version.isEmpty {
@@ -839,13 +807,14 @@ private struct CustomAgentDetailView: View {
                     ProgressView().controlSize(.small)
                 } else if let result = testResult {
                     if let err = result.error {
-                        Text(err).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                        Text(err).font(.caption).foregroundStyle(ArtelTheme.amber).lineLimit(1)
                     } else if let v = result.version {
-                        Text("OK: \(v)").font(.caption).foregroundStyle(.green).lineLimit(1)
+                        Text("OK: \(v)").font(.caption).foregroundStyle(ArtelTheme.emerald).lineLimit(1)
                     } else {
-                        Text("Found").font(.caption).foregroundStyle(.green)
+                        Text("Found").font(.caption).foregroundStyle(ArtelTheme.emerald)
                     }
                 }
+                AgentNetworkButton(agent: agent).controlSize(.small)
                 Button("Test CLI") {
                     isTesting = true
                     testResult = nil
@@ -986,15 +955,16 @@ private struct InvalidAgentFileView: View {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([error.fileURL]) }
                 Button("Delete", role: .destructive) { model.deleteCustomAgentFile(at: error.fileURL) }
             }
-            .padding(14)
+            .windowToolbar()
+            Divider()
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(ArtelTheme.amber)
                 Text(saveError ?? error.message).font(.caption)
                 Spacer()
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.12))
+            .background(ArtelTheme.amber.opacity(0.12))
             TextEditor(text: $text)
                 .font(.system(size: 12.5, design: .monospaced))
                 .padding(8)
@@ -1005,7 +975,7 @@ private struct InvalidAgentFileView: View {
                     saveError = model.saveCustomAgentRawToml(at: error.fileURL, scope: error.scope, toml: text)
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .buttonStyle(.glassProminent)
+                .buttonStyle(WindowButtonStyle(prominent: true))
             }
             .padding(12)
         }
@@ -1022,16 +992,16 @@ private struct InvalidAgentFileView: View {
 
 struct AgentTrustSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: PendingAgentTrust
 
     var body: some View {
         let a = request.agent
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.shield.fill").font(.title2).foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.shield.fill").font(.title2).foregroundStyle(ArtelTheme.amber)
                 Text("Trust Project Agent “\(a.displayName)”?")
-                    .font(.title3.bold())
+                    .font(WindowMetrics.heading)
             }
             Text("This agent is defined inside project “\(request.projectName)” and specifies custom command settings. Only trust it if you reviewed the file.")
                 .font(.callout)
@@ -1063,7 +1033,7 @@ struct AgentTrustSheet: View {
                     }
                 }
             }
-            .formStyle(.grouped)
+            .windowForm()
 
             HStack {
                 Button("Show in Finder") {
@@ -1083,10 +1053,10 @@ struct AgentTrustSheet: View {
                     proceed()
                 }
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.glassProminent)
+                .buttonStyle(WindowButtonStyle(prominent: true))
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 560)
     }
 }

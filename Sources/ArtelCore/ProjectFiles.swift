@@ -107,3 +107,80 @@ public enum ProjectFiles {
         return parts.indices.map { parts[...$0].joined(separator: "/") }
     }
 }
+
+public enum FileCompletion {
+    public struct Query: Equatable, Sendable {
+        public var text: String
+        public var range: NSRange
+
+        public init(text: String, range: NSRange) {
+            self.text = text
+            self.range = range
+        }
+    }
+
+    static let atRE = try! NSRegularExpression(pattern: #"(?:^|[\s(\{"'`])@([\w./+\-\[\]@]*)$"#)
+
+    public static func query(in text: String, caret: Int) -> Query? {
+        let ns = text as NSString
+        guard caret >= 0, caret <= ns.length else { return nil }
+        let lineStart = ns.lineRange(for: NSRange(location: max(0, caret - 1), length: 0)).location
+        let start = caret > 0 && ns.character(at: caret - 1) == 10 ? caret : lineStart
+        let line = ns.substring(with: NSRange(location: start, length: caret - start))
+        let lns = line as NSString
+        let full = NSRange(location: 0, length: lns.length)
+        guard let m = atRE.firstMatch(in: line, range: full) else { return nil }
+        let argRange = m.range(at: 1)
+        let atLocation = argRange.location - 1
+        let replaceRange = NSRange(location: start + atLocation, length: argRange.length + 1)
+        return Query(text: lns.substring(with: argRange), range: replaceRange)
+    }
+
+    public static func candidates(_ query: Query, files: [String], limit: Int = 30) -> [DocsCompletion.Candidate] {
+        let q = query.text.trimmingCharacters(in: .whitespaces)
+        if q.isEmpty {
+            var out: [DocsCompletion.Candidate] = []
+            out.reserveCapacity(limit)
+            for path in files {
+                if path.hasPrefix(".artel/") || path.hasPrefix(".aide/") { continue }
+                let name = (path as NSString).lastPathComponent
+                out.append(DocsCompletion.Candidate(title: name, path: path, insertion: "@\(path)"))
+                if out.count >= limit { break }
+            }
+            return out
+        }
+        let opts: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        let bucketCap = limit * 4
+        var rank0: [(path: String, name: String)] = []
+        var rank1: [(path: String, name: String)] = []
+        var rank2: [(path: String, name: String)] = []
+        for path in files {
+            if path.hasPrefix(".artel/") || path.hasPrefix(".aide/") { continue }
+            let name = (path as NSString).lastPathComponent
+            if name.range(of: q, options: [opts, .anchored]) != nil {
+                if rank0.count < bucketCap { rank0.append((path, name)) }
+            } else if rank0.count < limit, name.range(of: q, options: opts) != nil {
+                if rank1.count < bucketCap { rank1.append((path, name)) }
+            } else if rank0.count + rank1.count < limit, path.range(of: q, options: opts) != nil {
+                if rank2.count < bucketCap { rank2.append((path, name)) }
+            }
+        }
+        let order: ((path: String, name: String), (path: String, name: String)) -> Bool = { a, b in
+            if a.path.count != b.path.count { return a.path.count < b.path.count }
+            return a.path.caseInsensitiveCompare(b.path) == .orderedAscending
+        }
+        rank0.sort(by: order)
+        var picked = Array(rank0.prefix(limit))
+        if picked.count < limit {
+            rank1.sort(by: order)
+            picked += rank1.prefix(limit - picked.count)
+        }
+        if picked.count < limit {
+            rank2.sort(by: order)
+            picked += rank2.prefix(limit - picked.count)
+        }
+        return picked.map { item in
+            DocsCompletion.Candidate(title: item.name, path: item.path, insertion: "@\(item.path)")
+        }
+    }
+}

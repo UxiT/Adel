@@ -27,6 +27,7 @@ enum ArtelTheme {
     static let workspaceBackground = TerminalProfile.Palette.graphite.adaptiveColor(\.background)
     static let workspace = Color(nsColor: workspaceBackground)
     static let workspaceSecondary = Color(nsColor: TerminalProfile.Palette.graphite.adaptiveColor(\.foreground))
+    static let controlText = dynamic(light: rgb(0x191B22), dark: rgb(0xF2F3F7))
     static let workspaceMuted = dynamic(light: rgb(0x656979), dark: rgb(0x989AA5))
     static let paneHeader = dynamic(light: rgb(0xFAFAFB), dark: rgb(0x1B1C20))
 
@@ -46,6 +47,7 @@ enum ArtelTheme {
     static let amber = dynamic(light: rgb(0x874B05), dark: rgb(0xF59E0B))
     static let coral = dynamic(light: rgb(0x9D3D09), dark: rgb(0xFB923C))
     static let crimson = dynamic(light: rgb(0xB01F3E), dark: rgb(0xFF6B7F))
+    static let violet = dynamic(light: rgb(0x7432B8), dark: rgb(0xC29BFF))
     static let sky = dynamic(light: rgb(0x08628C), dark: rgb(0x38BDF8))
     static let muted = dynamic(light: rgb(0x555D6B), dark: rgb(0x9DA5B3))
     static let onSolid = dynamic(light: .white, dark: rgb(0x0B0C0E))
@@ -164,7 +166,7 @@ struct ProjectBadge: View {
 
     private var letterBadge: some View {
         let name = project?.name ?? "?"
-        return RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+        return Rectangle()
             .fill(ProjectPalette.color(project?.colorIndex ?? 0).gradient)
             .frame(width: size, height: size)
             .overlay {
@@ -252,7 +254,7 @@ extension SessionActivity {
     }
 }
 
-struct ActivityCapsule: View {
+struct ActivityBadge: View {
     let activity: SessionActivity
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -273,8 +275,8 @@ struct ActivityCapsule: View {
         .foregroundStyle(activity.color)
         .padding(.horizontal, 7)
         .padding(.vertical, 2.5)
-        .background(Capsule().fill(activity.color.opacity(0.10)))
-        .overlay(Capsule().strokeBorder(activity.color.opacity(0.25), lineWidth: 1))
+        .background(activity.color.opacity(0.10))
+        .hairlineBorder(activity.color.opacity(0.25))
         .fixedSize()
     }
 }

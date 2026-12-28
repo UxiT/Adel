@@ -4,8 +4,8 @@ import SwiftUI
 struct WorkspaceView: View {
     @Environment(AppModel.self) private var model
 
-    @Binding var panelVisible: Bool
     let barHeight: CGFloat
+    let titleInset: CGFloat
     @State private var changes: SessionRecord?
 
     private var focused: SessionRecord? { model.focusedSessionID.flatMap(model.record) }
@@ -22,7 +22,7 @@ struct WorkspaceView: View {
             WorkspaceFooter(record: focused)
         }
         .background(ArtelTheme.workspace)
-        .sheet(item: $changes) { record in
+        .adelSheet(item: $changes) { record in
             let task = model.task(for: record)
             VStack(spacing: 0) {
                 HStack {
@@ -48,10 +48,7 @@ struct WorkspaceView: View {
         let panel = model.selectedTab?.terminalPanel
         let expanded = model.state.expandedSessionID
         let shown = panel?.hidden == false && (expanded == nil || expanded == panel?.sessionID)
-        return HStack(spacing: 6) {
-            if !panelVisible {
-                SidebarToggle(visible: $panelVisible).padding(.leading, trafficLightsWidth)
-            }
+        return HStack(spacing: WindowMetrics.toolSpacing) {
             if let project {
                 Menu {
                     ProjectMenu(project: project)
@@ -84,7 +81,8 @@ struct WorkspaceView: View {
                 .help("View changes for \(focused.name)")
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, WindowMetrics.toolbarInset)
+        .padding(.leading, titleInset)
         .frame(height: barHeight)
         .background(WindowDragArea())
     }
@@ -100,8 +98,9 @@ private struct WorkspaceFooter: View {
                 if let branch = model.task(for: record)?.branch, !branch.isEmpty {
                     Label(branch, systemImage: "arrow.triangle.branch")
                 } else {
-                    Label((record.cwd as NSString).abbreviatingWithTildeInPath, systemImage: "folder")
-                        .truncationMode(.middle).help(record.cwd)
+                    let directory = model.displayedDirectory(for: record)
+                    Label((directory as NSString).abbreviatingWithTildeInPath, systemImage: "folder")
+                        .truncationMode(.middle).help(directory)
                 }
             }
             Spacer(minLength: 4)
@@ -122,12 +121,7 @@ private struct WorkspaceFooter: View {
             }
             Text("Local Mac")
         }
-        .font(.system(size: 11))
-        .foregroundStyle(ArtelTheme.muted)
-        .lineLimit(1)
-        .padding(.horizontal, 14)
-        .frame(height: 28)
-        .background(ArtelTheme.paneHeader)
+        .windowFooter()
     }
 }
 
@@ -219,8 +213,7 @@ private struct TabButton: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 28)
-        .background(RoundedRectangle(cornerRadius: 6)
-            .fill(selected && closable ? ArtelTheme.selection : hovering ? ArtelTheme.hover : .clear))
+        .background(selected && closable ? ArtelTheme.selection : hovering ? ArtelTheme.hover : .clear)
         .onHover { hovering = $0 }
         .dropDestination(for: String.self) { ids, _ in
             guard let id = ids.first, model.record(id) != nil else { return false }
@@ -274,8 +267,9 @@ struct PaneArea: View {
                 GeometryReader { geo in
                     let rect = PaneRect(x: 0, y: 0, width: geo.size.width, height: geo.size.height)
                     let frames = layout.frames(in: rect, gap: gap)
+                    let paneIDs = layout.paneIDs
                     ZStack(alignment: .topLeading) {
-                        ForEach(layout.paneIDs, id: \.self) { id in
+                        ForEach(paneIDs, id: \.self) { id in
                             if let record = model.record(id), let frame = frames[id] {
                                 SessionCard(record: record, expanded: expanded == id, multiplePanes: layout.isSplit)
                                     .frame(width: frame.width, height: frame.height)
@@ -305,6 +299,7 @@ struct PaneArea: View {
                     }
                     .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                     .coordinateSpace(.named(SplitHandle.space))
+                    .onChange(of: paneIDs, initial: true) { _, _ in model.refreshTerminalDirectories() }
                     .onChange(of: geo.size, initial: true) { _, size in model.workspaceSize = size }
                 }
             } else if !model.isDraggingTask {
@@ -326,30 +321,22 @@ private struct EmptyWorkspace: View {
     var body: some View {
         let hidden = model.selectedTab?.terminalPanel?.hidden == true
         let noProjects = model.state.projects.isEmpty
-        VStack(spacing: 16) {
-            Image(systemName: noProjects ? "folder.badge.plus" : "rectangle.split.2x1")
-                .font(.system(size: 30, weight: .light)).foregroundStyle(ArtelTheme.muted)
+        let title = noProjects ? "Add a project to get started" : hidden ? "Quick terminal hidden" : "Start a session or drop a task here"
+        WindowEmptyState(title: title, symbol: noProjects ? "folder.badge.plus" : "rectangle.split.2x1") {
             if noProjects {
-                Text("Add a project to get started").font(.title3.weight(.semibold))
                 Button("Choose Folder…") { ProjectPicker.present(model) }
             } else {
-                Text(hidden ? "Quick terminal hidden" : "Start a session or drop a task here")
-                    .font(.title3.weight(.semibold))
-                HStack(spacing: 10) {
-                    Button("New Session…") {
-                        model.newSessionRequest = NewSessionRequest(projectID: model.currentProject?.id ?? model.focusedProjectID)
-                    }
-                    .disabled(!model.isReady)
-                    Button(hidden ? "Show Terminal" : "New Terminal") {
-                        if hidden { model.toggleTerminalPanel() }
-                        else { model.splitWithTerminal(nil) }
-                    }
-                    .disabled(!hidden && !model.canOpenTerminal)
+                Button("New Session…") {
+                    model.newSessionRequest = NewSessionRequest(projectID: model.currentProject?.id ?? model.focusedProjectID)
                 }
+                .disabled(!model.isReady)
+                Button(hidden ? "Show Terminal" : "New Terminal") {
+                    if hidden { model.toggleTerminalPanel() }
+                    else { model.splitWithTerminal(nil) }
+                }
+                .disabled(!hidden && !model.canOpenTerminal)
             }
         }
-        .buttonStyle(OutlineButtonStyle())
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(FolderDropModifier())
     }
 }
@@ -435,11 +422,10 @@ struct NewSessionTile: View {
             .foregroundStyle(hovering || targeted ? .primary : .secondary)
             .padding(8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .glassEffect(targeted ? .regular.tint(Color.accentColor.opacity(0.35)).interactive() : .regular.interactive(),
-                         in: .rect(cornerRadius: 14))
+            .background(targeted ? ArtelTheme.accent.opacity(0.12) : ArtelTheme.paneHeader)
             .overlay {
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(style: StrokeStyle(lineWidth: targeted ? 2.5 : 1.5, dash: [6, 4]))
+                Rectangle()
+                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
                     .foregroundStyle(hovering || targeted ? Color.accentColor : Color.secondary.opacity(0.5))
             }
             .contentShape(Rectangle())

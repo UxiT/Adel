@@ -166,6 +166,36 @@ import Testing
     }
 
     @Test(.enabled(if: LegacyAideTests.tmuxBinary != nil))
+    func currentDirectoriesFollowEachActiveShell() async throws {
+        let root = URL(fileURLWithPath: "/private/tmp/adel-cwd-\(UUID().uuidString.prefix(8))")
+        let child = root.appendingPathComponent("two words: папка")
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tmux = Tmux(executable: try #require(LegacyAideTests.tmuxBinary),
+                        configFile: URL(fileURLWithPath: "/dev/null"),
+                        environment: ["TMUX_TMPDIR": root.path, "HOME": root.path, "PATH": "/usr/bin:/bin"])
+        try tmux.newSession(name: "first", cwd: root.path, env: [:], command: ["/bin/sh", "-i"])
+        defer { tmux.kill("first") }
+        try tmux.newSession(name: "other", cwd: root.path, env: [:], command: ["/bin/sh", "-i"])
+        defer { tmux.kill("other") }
+
+        func expectDirectories(first: String) async throws {
+            let expected = ["first": first, "other": root.path]
+            for _ in 0..<50 {
+                if tmux.currentDirectories() == expected { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(tmux.currentDirectories() == expected)
+        }
+
+        try await expectDirectories(first: root.path)
+        try tmux.sendLine("cd 'two words: '*", to: "first")
+        try await expectDirectories(first: child.path)
+        try tmux.sendLine("cd ..", to: "first")
+        try await expectDirectories(first: root.path)
+    }
+
+    @Test(.enabled(if: LegacyAideTests.tmuxBinary != nil))
     func imagePassthroughOnFreshAndSurvivingServers() async throws {
         let dir = URL(fileURLWithPath: "/tmp/artel-img-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

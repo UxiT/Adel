@@ -17,7 +17,7 @@ public struct Project: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     public init(id: UUID = UUID(), name: String, path: String, colorIndex: Int = 0,
                 permissionMode: String = "auto", defaultModel: String? = nil, taskPrefix: String = Project.defaultTaskPrefix,
-                baseBranch: String? = nil, storeArtelInGit: Bool = true) {
+                baseBranch: String? = nil, storeArtelInGit: Bool = false) {
         self.id = id
         self.name = name
         self.path = path
@@ -79,6 +79,8 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
     public var tabID: UUID?
     public var kind: SessionKind = .agent
     public var terminalProfileID: String?
+    public var awaitsTerminalPrompt: Bool
+    public var seatbeltProfile: SeatbeltProfile?
     public var exited: Bool
     public var conversationID: String?
     public var taskID: String?
@@ -99,12 +101,27 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.tabID = tabID
         self.kind = kind
         self.terminalProfileID = terminalProfileID
+        self.awaitsTerminalPrompt = kind == .terminal && Self.isDefaultTerminalName(name)
         self.exited = exited
         self.conversationID = conversationID
     }
 
     public var tmuxName: String { Tmux.sessionPrefix + id }
     public var isTerminal: Bool { kind == .terminal }
+
+    private static func isDefaultTerminalName(_ name: String) -> Bool {
+        if name == "Terminal" { return true }
+        guard name.hasPrefix("Terminal "), let number = Int(name.dropFirst("Terminal ".count)) else { return false }
+        return number > 0 && name == "Terminal \(number)"
+    }
+
+    public mutating func applyTerminalPrompt(_ prompt: String) -> Bool {
+        guard isTerminal, !exited, awaitsTerminalPrompt, taskID == nil,
+              let title = NoTaskStore.title(from: prompt) else { return false }
+        name = title
+        awaitsTerminalPrompt = false
+        return true
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -119,6 +136,9 @@ public struct SessionRecord: Codable, Identifiable, Equatable, Hashable, Sendabl
         tabID = try c.decodeIfPresent(UUID.self, forKey: .tabID)
         kind = try c.decodeIfPresent(SessionKind.self, forKey: .kind) ?? .agent
         terminalProfileID = try c.decodeIfPresent(String.self, forKey: .terminalProfileID)
+        awaitsTerminalPrompt = try c.decodeIfPresent(Bool.self, forKey: .awaitsTerminalPrompt)
+            ?? (kind == .terminal && Self.isDefaultTerminalName(name))
+        seatbeltProfile = try? c.decode(SeatbeltProfile.self, forKey: .seatbeltProfile)
         exited = try c.decodeIfPresent(Bool.self, forKey: .exited) ?? false
         conversationID = try c.decodeIfPresent(String.self, forKey: .conversationID)
         taskID = try c.decodeIfPresent(String.self, forKey: .taskID)
@@ -184,6 +204,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var claudePath: String?
     public var kimiPath: String?
     public var codexPath: String?
+    public var agyPath: String?
+    public var geminiPath: String?
     public var tmuxPath: String?
     public var preferBundledTmux = false
     public var defaultAgentID: String?
@@ -192,6 +214,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var notifications = NotificationSettings()
     public var archiveNoTaskSessions = true
     public var limits = LimitSettings()
+    public var network = AgentNetwork()
     public var fonts = FontSettings()
     public var terminalProfiles = TerminalProfiles()
     public var ghosttyUseUserConfig = false
@@ -210,6 +233,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         claudePath = try c.decodeIfPresent(String.self, forKey: .claudePath)
         kimiPath = try c.decodeIfPresent(String.self, forKey: .kimiPath)
         codexPath = try c.decodeIfPresent(String.self, forKey: .codexPath)
+        agyPath = try c.decodeIfPresent(String.self, forKey: .agyPath)
+        geminiPath = try c.decodeIfPresent(String.self, forKey: .geminiPath)
         tmuxPath = try c.decodeIfPresent(String.self, forKey: .tmuxPath)
         preferBundledTmux = try c.decodeIfPresent(Bool.self, forKey: .preferBundledTmux) ?? false
         defaultAgentID = try c.decodeIfPresent(String.self, forKey: .defaultAgentID)
@@ -218,6 +243,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         notifications = try c.decodeIfPresent(NotificationSettings.self, forKey: .notifications) ?? NotificationSettings()
         archiveNoTaskSessions = try c.decodeIfPresent(Bool.self, forKey: .archiveNoTaskSessions) ?? true
         limits = try c.decodeIfPresent(LimitSettings.self, forKey: .limits) ?? LimitSettings()
+        network = (try? c.decode(AgentNetwork.self, forKey: .network)) ?? AgentNetwork()
         fonts = try c.decodeIfPresent(FontSettings.self, forKey: .fonts) ?? FontSettings()
         terminalProfiles = try c.decodeIfPresent(TerminalProfiles.self, forKey: .terminalProfiles) ?? TerminalProfiles()
         ghosttyUseUserConfig = try c.decodeIfPresent(Bool.self, forKey: .ghosttyUseUserConfig) ?? false
@@ -239,6 +265,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encodeIfPresent(claudePath, forKey: .claudePath)
         try c.encodeIfPresent(kimiPath, forKey: .kimiPath)
         try c.encodeIfPresent(codexPath, forKey: .codexPath)
+        try c.encodeIfPresent(agyPath, forKey: .agyPath)
+        try c.encodeIfPresent(geminiPath, forKey: .geminiPath)
         try c.encodeIfPresent(tmuxPath, forKey: .tmuxPath)
         try c.encode(preferBundledTmux, forKey: .preferBundledTmux)
         try c.encodeIfPresent(defaultAgentID, forKey: .defaultAgentID)
@@ -247,6 +275,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try c.encode(notifications, forKey: .notifications)
         try c.encode(archiveNoTaskSessions, forKey: .archiveNoTaskSessions)
         try c.encode(limits, forKey: .limits)
+        try c.encode(network, forKey: .network)
         try c.encode(fonts, forKey: .fonts)
         try c.encode(terminalProfiles, forKey: .terminalProfiles)
         try c.encode(ghosttyUseUserConfig, forKey: .ghosttyUseUserConfig)
@@ -260,8 +289,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case claudePath, kimiPath, codexPath, tmuxPath, preferBundledTmux, defaultAgentID, disabledAgents, defaultModels
-        case notifications, archiveNoTaskSessions, limits, fonts, terminalProfiles, ghosttyUseUserConfig, agentThemeName
+        case claudePath, kimiPath, codexPath, agyPath, geminiPath, tmuxPath, preferBundledTmux, defaultAgentID, disabledAgents, defaultModels
+        case notifications, archiveNoTaskSessions, limits, network, fonts, terminalProfiles, ghosttyUseUserConfig, agentThemeName
         case terminalCopyOnSelect, terminalDimInactivePanes, terminalVisualBell
         case taskTemplate, promptFrame, trustedProjectAgents
         case defaultModel
@@ -338,7 +367,7 @@ public struct FontSettings: Codable, Equatable, Sendable {
 }
 
 public struct LimitSettings: Codable, Equatable, Sendable {
-    public static let agentIDs = [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id]
+    public static let agentIDs = [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id, AntigravityAgent.id]
     public static let defaultVisibleAgents = Set(agentIDs)
 
     public var enabled = true
@@ -417,6 +446,22 @@ public struct SessionLaunchSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct TaskRuntimeState: Codable, Equatable, Sendable {
+    public var branch: String?
+    public var worktree: String?
+    public var sessions: [String]
+
+    public init(branch: String? = nil, worktree: String? = nil, sessions: [String] = []) {
+        self.branch = branch
+        self.worktree = worktree
+        self.sessions = sessions
+    }
+
+    public var isEmpty: Bool {
+        branch == nil && worktree == nil && sessions.isEmpty
+    }
+}
+
 public struct AppState: Codable, Equatable, Sendable {
     public var projects: [Project] = []
     public var sessions: [SessionRecord] = []
@@ -424,6 +469,7 @@ public struct AppState: Codable, Equatable, Sendable {
     public var selectedTabID: UUID?
     public var expandedSessionID: String?
     public var lastSessionSettings: SessionLaunchSettings?
+    public var taskRuntime: [String: TaskRuntimeState] = [:]
     public var settings = AppSettings()
 
     public init() {}
@@ -438,6 +484,7 @@ public struct AppState: Codable, Equatable, Sendable {
         selectedTabID = try c.decodeIfPresent(UUID.self, forKey: .selectedTabID)
         expandedSessionID = try c.decodeIfPresent(String.self, forKey: .expandedSessionID)
         lastSessionSettings = try c.decodeIfPresent(SessionLaunchSettings.self, forKey: .lastSessionSettings)
+        taskRuntime = try c.decodeIfPresent([String: TaskRuntimeState].self, forKey: .taskRuntime) ?? [:]
         settings = try c.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
     }
 

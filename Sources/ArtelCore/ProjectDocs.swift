@@ -32,7 +32,73 @@ public enum ProjectDocs {
     public static let specFolders = ["docs", "specs", "spec"]
     public static let claudeMD = "CLAUDE.md"
     static let importRE = try! NSRegularExpression(pattern: #"(?<![\w/@.])@([\w./-]+)"#)
-    static let linkRE = try! NSRegularExpression(pattern: #"\]\(([^)\s]+)\)"#)
+    static let linkRE = try! NSRegularExpression(pattern: #"(?<!!)\[[^\]\n]*\]\(([^)\s]+)\)"#)
+    static let inlineCodeRE = try! NSRegularExpression(pattern: #"`[^`\n]+`"#)
+
+    public static func linkImports(in text: String) -> String {
+        let linked = Set(linkedPaths(in: text))
+        guard !linked.isEmpty else { return text }
+        var inFence = false
+        let lines = text.components(separatedBy: "\n")
+        var out: [String] = []
+        out.reserveCapacity(lines.count)
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                inFence.toggle()
+                out.append(line)
+                continue
+            }
+            if inFence {
+                out.append(line)
+                continue
+            }
+            out.append(rewriteLineImports(line, linked: linked))
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private static func rewriteLineImports(_ line: String, linked: Set<String>) -> String {
+        let ns = line as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let codeRanges = inlineCodeRE.matches(in: line, range: full).map(\.range)
+        func insideCode(_ range: NSRange) -> Bool {
+            codeRanges.contains { NSIntersectionRange($0, range).length > 0 }
+        }
+        var replacements: [(range: NSRange, value: String)] = []
+        var linkSpans: [NSRange] = []
+        for m in linkRE.matches(in: line, range: full) {
+            guard !insideCode(m.range) else { continue }
+            linkSpans.append(m.range)
+            let destRange = m.range(at: 1)
+            let raw = ns.substring(with: destRange)
+            var normalized = raw
+            if let hash = normalized.firstIndex(of: "#") { normalized = String(normalized[..<hash]) }
+            if normalized.hasPrefix("./") { normalized.removeFirst(2) }
+            normalized = (normalized as NSString).standardizingPath
+            guard linked.contains(normalized) else { continue }
+            let enc = normalized.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? normalized
+            replacements.append((destRange, "artel-doc:\(enc)"))
+        }
+        for m in importRE.matches(in: line, range: full) {
+            guard !insideCode(m.range) else { continue }
+            if linkSpans.contains(where: { NSIntersectionRange($0, m.range).length > 0 }) { continue }
+            let pathRange = m.range(at: 1)
+            var raw = ns.substring(with: pathRange)
+            while raw.hasSuffix(".") || raw.hasSuffix(",") || raw.hasSuffix(":") { raw.removeLast() }
+            let normalized = (raw as NSString).standardizingPath
+            guard linked.contains(normalized) else { continue }
+            let enc = normalized.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? normalized
+            let fullAtRange = NSRange(location: m.range.location, length: 1 + (raw as NSString).length)
+            replacements.append((fullAtRange, "[@\(raw)](artel-doc:\(enc))"))
+        }
+        guard !replacements.isEmpty else { return line }
+        let mutable = NSMutableString(string: line)
+        for item in replacements.sorted(by: { $0.range.location > $1.range.location }) {
+            mutable.replaceCharacters(in: item.range, with: item.value)
+        }
+        return mutable as String
+    }
 
     public static func linkedPaths(in text: String) -> [String] {
         var found: [String] = []

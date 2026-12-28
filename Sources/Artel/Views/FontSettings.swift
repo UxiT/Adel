@@ -24,7 +24,7 @@ struct FontSettingsView: View {
                     .disabled(model.state.settings.fonts == FontSettings())
             }
         }
-        .formStyle(.grouped)
+        .windowForm()
     }
 }
 
@@ -50,7 +50,7 @@ private struct FontRow: View {
                 Spacer()
                 if choice != FontChoice(size: defaultSize) {
                     Button("Default") { choice = FontChoice(size: defaultSize) }
-                        .buttonStyle(.link).font(.caption)
+                        .buttonStyle(WindowLinkStyle()).font(.caption)
                 }
             }
         } footer: {
@@ -65,15 +65,17 @@ struct FontControls: View {
 
     private var families: [String] { monospaced ? FontFamilies.monospaced : FontFamilies.all }
 
-    var body: some View {
-        Picker("Font", selection: $choice.family) {
-            Text(monospaced ? "System Monospaced" : "System").tag(String?.none)
-            Divider()
-            if let f = choice.family, !families.contains(f) {
-                Text("\(f) (not installed)").tag(Optional(f))
-            }
-            ForEach(families, id: \.self) { Text($0).tag(Optional($0)) }
+    private var options: [WindowPicker<String?>.Option] {
+        let names = families
+        var options = [WindowPicker<String?>.Option(value: nil, title: monospaced ? "System Monospaced" : "System")]
+        if let f = choice.family, !names.contains(f) {
+            options.append(.init(value: f, title: "\(f) (not installed)"))
         }
+        return options + names.map { .init(value: $0, title: $0) }
+    }
+
+    var body: some View {
+        WindowPicker(title: "Font", selection: $choice.family, options: options, showsLabel: true)
         Stepper(value: $choice.size, in: FontChoice.sizeRange, step: 1) {
             HStack {
                 Text("Size")

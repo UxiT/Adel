@@ -44,7 +44,12 @@ import Testing
         #expect(try String(contentsOf: logs.appendingPathComponent("abc123-events.jsonl"), encoding: .utf8) == "one\n")
         #expect(try String(contentsOf: logs.appendingPathComponent("abc123-conversation.log"), encoding: .utf8) == "transcript\n")
         let ignore = try String(contentsOf: root.appendingPathComponent(".artel/.gitignore"), encoding: .utf8)
-        #expect(ignore.contains("no-task/"))
+        #expect(ignore == "*\n")
+        var trackedProject = project
+        trackedProject.storeArtelInGit = true
+        try TaskStore.syncArtelGitignore(trackedProject)
+        let trackedIgnore = try String(contentsOf: root.appendingPathComponent(".artel/.gitignore"), encoding: .utf8)
+        #expect(trackedIgnore.contains("no-task/"))
 
         let updated = try NoTaskStore.archive(session: record, project: project, firstPrompt: "Другой промпт",
                                               now: Date(timeIntervalSince1970: 3_000))

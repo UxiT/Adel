@@ -26,6 +26,8 @@ struct FileTreeView: View {
         List(selection: $selection) {
             FileTreeRows(nodes: nodes, docs: docs, expanded: $expanded, menu: menu)
         }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
     }
 }
 
@@ -79,16 +81,16 @@ private struct FileRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: icon).foregroundStyle(doc == nil ? Color.secondary : Color.accentColor)
+            Image(systemName: icon).foregroundStyle(doc == nil ? Color.secondary : ArtelTheme.accent)
             Text(node.name).lineLimit(1)
                 .fontWeight(doc == nil ? .regular : .medium)
             Spacer(minLength: 0)
             if let doc {
                 if !doc.exists {
-                    Text("missing").font(.caption2).foregroundStyle(.red)
+                    Text("missing").font(.caption2).foregroundStyle(ArtelTheme.crimson)
                         .help("CLAUDE.md links to a file that doesn't exist")
                 } else if doc.kind == .spec && !doc.linked {
-                    Image(systemName: "link.badge.plus").foregroundStyle(.orange)
+                    Image(systemName: "link.badge.plus").foregroundStyle(ArtelTheme.amber)
                         .help("The spec isn't linked in CLAUDE.md — the agent won't see it on its own. Right-click → “Link in CLAUDE.md as Spec”.")
                 } else {
                     Text(doc.kind == .context ? "context" : doc.kind == .spec ? "spec" : "description")

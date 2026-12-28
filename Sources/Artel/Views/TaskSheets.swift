@@ -3,46 +3,60 @@ import SwiftUI
 
 struct TaskLaunchSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: TaskLaunchRequest
 
+    @State private var chosenAgentID = ClaudeCodeAgent.id
     @State private var chosenModel: String?
     @State private var customModel = ""
-    @State private var saveModel = true
+    @State private var permissionMode = "auto"
+    @State private var saveSettings = true
     @State private var clearContext = true
+    @State private var splitAxis: SplitAxis?
+    @State private var initialized = false
     @AppStorage("launch.useWorktree") private var useWorktree = false
 
-    private let customTag = "__custom__"
+    private let customTag = LaunchPickers.customModel
 
     var body: some View {
         if let task = model.task(request.taskID) {
-            let agent = model.agent(for: task)
+            let project = model.project(task.projectID)
+            let agent = model.agent(forID: chosenAgentID, projectID: task.projectID)
             let target = request.sessionID.flatMap { model.record($0) }
             let otherTask = target.map {
-                $0.taskID != task.taskID || $0.projectID != task.projectID || $0.agentID != task.agent
+                $0.taskID != task.taskID || $0.projectID != task.projectID || $0.agentID != chosenAgentID
             } ?? false
-            let needsModel = task.model == nil || task.model == ""
-            let isGit = model.project(task.projectID).map(model.isGitRepository) ?? false
+            let isGit = project.map(model.isGitRepository) ?? false
+            let resolvedModel: String? = chosenModel == customTag
+                ? customModel.trimmingCharacters(in: .whitespaces)
+                : chosenModel
+            let changedFromTask = chosenAgentID != task.agent || resolvedModel != task.model
+            let canLaunch = (chosenModel != customTag || !customModel.trimmingCharacters(in: .whitespaces).isEmpty)
+                && model.agentPath(for: chosenAgentID, projectID: task.projectID) != nil
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Launch \(task.taskID)").font(.title3.bold())
-                    Text(task.title).foregroundStyle(.secondary)
+                    Text("Launch \(task.taskID)").font(WindowMetrics.heading)
+                    Text(task.title).foregroundStyle(.secondary).lineLimit(2)
                     Text(target.map { "Into session “\($0.name)”" } ?? "Into a new session")
                         .font(.callout)
                 }
 
                 Form {
-                    if needsModel {
-                        Picker("Model", selection: $chosenModel) {
-                            ForEach(agent.models) { m in Text(m.title).tag(m.id) }
-                            Text("Other…").tag(Optional(customTag))
-                        }
-                        if chosenModel == customTag {
-                            TextField("Model ID", text: $customModel)
-                        }
-                        Toggle("Save Model in Task", isOn: $saveModel)
-                    } else {
-                        LabeledContent("Model", value: task.model ?? "")
+                    WindowPicker(title: "Agent", selection: $chosenAgentID,
+                                 options: model.enabledAgents(for: task.projectID).map {
+                                     .init(value: $0.agentID, title: $0.displayName)
+                                 }, showsLabel: true)
+                    WindowPicker(title: "Model", selection: $chosenModel, options: agent.models.map {
+                        .init(value: $0.id, title: $0.title)
+                    } + [.init(value: customTag, title: "Other…", divider: true)], showsLabel: true)
+                    if chosenModel == customTag {
+                        WindowField("Model ID", text: $customModel)
+                    }
+                    WindowPicker(title: "Permissions", selection: $permissionMode, options: agent.permissionModes.map {
+                        .init(value: $0, title: permissionTitle($0))
+                    }, showsLabel: true)
+                    if changedFromTask {
+                        Toggle("Save Agent and Model in Task", isOn: $saveSettings)
                     }
 
                     if let worktree = task.worktree {
@@ -61,6 +75,14 @@ struct TaskLaunchSheet: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
 
+                    if target == nil && model.layout(ofTab: model.selectedTabID) != nil {
+                        WindowPicker(title: "Split", selection: $splitAxis, options: [
+                            .init(value: nil, title: "Auto split"),
+                            .init(value: .horizontal, title: "Split right"),
+                            .init(value: .vertical, title: "Split below")
+                        ], showsLabel: true)
+                    }
+
                     if let target {
                         Toggle("Clear Previous Session Context", isOn: otherTask ? .constant(true) : $clearContext)
                             .disabled(otherTask)
@@ -69,40 +91,73 @@ struct TaskLaunchSheet: View {
                                 "The session is currently attached to \(target.taskID.map { "task \($0)" } ?? "work without a task") (\(model.project(target.projectID)?.name ?? "")). Its context will be cleared and the agent will restart in the working directory of task \(task.taskID).",
                                 systemImage: "exclamationmark.triangle.fill")
                                 .font(.callout)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(ArtelTheme.amber)
                         }
                     }
                 }
-                .formStyle(.grouped)
+                .windowForm()
 
                 HStack {
                     Spacer()
                     Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                    Button("Launch") {
-                        let m: String? = needsModel ? (chosenModel == customTag ? customModel.trimmingCharacters(in: .whitespaces) : chosenModel) : task.model
-                        model.launch(request, model: m, saveModel: needsModel && saveModel,
-                                     clearContext: otherTask || clearContext, useWorktree: isGit && useWorktree)
+                    let needsNetwork = model.state.settings.network.mode(for: agent.agentID, base: agent.baseAgentID) == .undecided
+                    Button(needsNetwork ? "Set Up Network…" : "Launch") {
+                        guard model.checkNetwork(for: agent) else { return }
+                        model.launch(request, agentID: chosenAgentID, model: resolvedModel,
+                                     hasExplicitModel: true,
+                                     permissionMode: permissionMode,
+                                     saveModel: saveSettings,
+                                     clearContext: otherTask || clearContext,
+                                     useWorktree: isGit && useWorktree,
+                                     placement: PanePlacement(axis: splitAxis))
                         dismiss()
                     }
+                    .buttonStyle(WindowButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(needsModel && chosenModel == customTag && customModel.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!canLaunch)
                 }
             }
-            .padding(20)
+            .padding(WindowMetrics.sheetInset)
             .frame(width: 520)
             .onAppear {
-                chosenModel = model.project(task.projectID)?.defaultModel(for: task.agent)
-                    ?? model.defaultModel(for: task.agent, projectID: task.projectID)
+                if model.isKnownAgent(task.agent, projectID: task.projectID),
+                   model.agentPath(for: task.agent, projectID: task.projectID) != nil {
+                    chosenAgentID = task.agent
+                } else {
+                    chosenAgentID = model.suggestedAgentID
+                }
+                applyAgentDefaults(for: task, preserveTaskModel: true)
+                DispatchQueue.main.async { initialized = true }
+            }
+            .onChange(of: chosenAgentID) { _, _ in
+                guard initialized else { return }
+                applyAgentDefaults(for: task, preserveTaskModel: false)
             }
         } else {
             Text("Task not found").padding(40)
+        }
+    }
+
+    private func applyAgentDefaults(for task: ArtelTask, preserveTaskModel: Bool) {
+        let project = model.project(task.projectID)
+        let agent = model.agent(forID: chosenAgentID, projectID: task.projectID)
+        permissionMode = agent.permissionMode(for: agent.defaultPermissionMode ?? project?.permissionMode ?? "auto")
+        let preset: String? = (preserveTaskModel && chosenAgentID == task.agent && !(task.model ?? "").isEmpty)
+            ? task.model
+            : (project?.defaultModel(for: chosenAgentID) ?? model.defaultModel(for: chosenAgentID, projectID: task.projectID))
+        if let preset, !agent.models.contains(where: { $0.id == preset }) {
+            chosenModel = customTag
+            customModel = preset
+        } else {
+            chosenModel = preset
+            customModel = ""
         }
     }
 }
 
 struct DoneSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: DoneRequest
     @State private var stopSessions = true
     @State private var removeWorktree = false
@@ -111,7 +166,7 @@ struct DoneSheet: View {
     var body: some View {
         if let task = model.task(request.taskID) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("Close \(task.taskID)?").font(.title3.bold())
+                Text("Close \(task.taskID)?").font(WindowMetrics.heading)
                 Text(task.title).foregroundStyle(.secondary)
                 Toggle("Stop Task Sessions", isOn: $stopSessions)
                     .disabled(model.sessions(for: task).isEmpty)
@@ -122,7 +177,7 @@ struct DoneSheet: View {
                         .padding(.leading, 18)
                         .help("Only if the branch is already merged: git won't delete an unmerged branch")
                     Text("Adel doesn't merge the branch for you. Uncommitted changes in the worktree will be lost.")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption).foregroundStyle(ArtelTheme.amber)
                         .opacity(removeWorktree ? 1 : 0)
                 }
                 HStack {
@@ -136,7 +191,7 @@ struct DoneSheet: View {
                     .keyboardShortcut(.defaultAction)
                 }
             }
-            .padding(20)
+            .padding(WindowMetrics.sheetInset)
             .frame(width: 460)
         }
     }
@@ -144,11 +199,10 @@ struct DoneSheet: View {
 
 struct CommitSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: CommitRequest
     @State private var message: String
     @FocusState private var editing: Bool
-    @State private var hoveringCommit = false
 
     init(request: CommitRequest) {
         self.request = request
@@ -162,7 +216,7 @@ struct CommitSheet: View {
                     .foregroundStyle(ArtelTheme.workspaceSecondary)
                     .accessibilityHidden(true)
                 Text("Commit changes")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(WindowMetrics.heading)
                     .fixedSize()
                 Spacer(minLength: 12)
                 if let project = model.project(request.projectID) {
@@ -173,32 +227,22 @@ struct CommitSheet: View {
                         .help(project.path)
                 }
             }
-            .padding(.horizontal, 20)
-            .frame(height: 48)
-            .background(ArtelTheme.paneHeader)
+            .sheetHeader()
             Divider()
             VStack(alignment: .leading, spacing: 16) {
                 CommitFileList(preview: request.preview)
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Commit message")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(WindowMetrics.label)
                         .foregroundStyle(ArtelTheme.workspaceSecondary)
                     TextField("Commit message", text: $message, axis: .vertical)
-                        .textFieldStyle(.plain)
+                        .textFieldStyle(WindowFieldStyle(focused: editing))
                         .lineLimit(1...4)
                         .focused($editing)
                         .focusEffectDisabled()
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .background(ArtelTheme.paneHeader, in: RoundedRectangle(cornerRadius: 7))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 7)
-                                .strokeBorder(editing ? ArtelTheme.accent.opacity(0.75) : ArtelTheme.hairlineStrong)
-                                .allowsHitTesting(false)
-                        }
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, WindowMetrics.sheetInset)
             .padding(.vertical, 16)
             Divider()
             actions
@@ -217,7 +261,6 @@ struct CommitSheet: View {
                 .foregroundStyle(ArtelTheme.workspaceMuted)
             Spacer(minLength: 8)
             Button("Cancel") { dismiss() }
-                .buttonStyle(OutlineButtonStyle())
                 .keyboardShortcut(.cancelAction)
             Button {
                 model.performCommit(request, message: message)
@@ -229,19 +272,12 @@ struct CommitSheet: View {
                         .opacity(0.7)
                         .accessibilityHidden(true)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 28)
-                .foregroundStyle(ArtelTheme.workspace)
-                .background(Color.primary, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WindowButtonStyle(prominent: true))
             .keyboardShortcut(.defaultAction)
             .disabled(empty)
-            .opacity(empty ? 0.4 : hoveringCommit ? 0.86 : 1)
-            .onHover { hoveringCommit = $0 }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, WindowMetrics.sheetInset)
         .padding(.vertical, 13)
         .background(ArtelTheme.paneHeader)
     }
@@ -283,12 +319,7 @@ private struct CommitFileList: View {
             .padding(.vertical, 4)
         }
         .font(.system(size: 12))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(ArtelTheme.hairlineStrong)
-                .allowsHitTesting(false)
-        }
+        .windowBorder()
     }
 
     private func row(_ file: TaskCommitPreview.File) -> some View {
@@ -303,7 +334,7 @@ private struct CommitFileList: View {
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundStyle(tint)
                 .frame(width: 18, height: 17)
-                .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                .background(tint.opacity(0.12))
             if let previous = file.previousPath {
                 pathLabel(previous)
                     .foregroundStyle(ArtelTheme.workspaceSecondary)

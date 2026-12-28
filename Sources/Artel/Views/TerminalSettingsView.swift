@@ -13,7 +13,15 @@ struct TerminalSettingsView: View {
     @State private var detectedConfigChecked = false
 
     private var profiles: TerminalProfiles { model.state.settings.terminalProfiles }
-    private var selected: TerminalProfile { profiles.resolve(selection) }
+    private var focusedTerminal: SessionRecord? {
+        guard let record = model.focusedSessionID.flatMap(model.record), record.isTerminal else { return nil }
+        return record
+    }
+
+    private var selected: TerminalProfile {
+        if selection == nil, let focusedTerminal { return model.state.settings.terminalProfile(for: focusedTerminal) }
+        return profiles.resolve(selection)
+    }
 
     var body: some View {
         @Bindable var model = model
@@ -30,6 +38,25 @@ struct TerminalSettingsView: View {
                 showingAgentThemePicker: $showingAgentThemePicker
             )
             Divider()
+            if let record = focusedTerminal {
+                HStack(spacing: 10) {
+                    Text("Focused terminal").foregroundStyle(.secondary)
+                    Text(record.name).lineLimit(1).truncationMode(.middle).help(record.name)
+                    Spacer(minLength: 0)
+                    WindowPicker(title: "Profile", selection: Binding(
+                        get: { model.state.settings.terminalProfile(for: record).id },
+                        set: { id in
+                            model.setTerminalProfile(id, for: record.id)
+                            selection = id
+                        }
+                    ), options: profiles.items.map { .init(value: $0.id, title: $0.name) }, showsLabel: true)
+                    .frame(width: 240)
+                    .id(record.id)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                Divider()
+            }
             HStack(spacing: 0) {
                 VStack(spacing: 0) {
                     List(profiles.items, selection: Binding(
@@ -39,11 +66,11 @@ struct TerminalSettingsView: View {
                         let colors = resolvedColors(for: profile)
                         HStack(spacing: 8) {
                             Image(systemName: "terminal")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(WindowMetrics.label)
                                 .foregroundStyle(colors.foreground)
                                 .frame(width: 26, height: 22)
-                                .background(colors.background, in: .rect(cornerRadius: 5))
-                                .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(ArtelTheme.hairlineStrong))
+                                .background(colors.background)
+                                .hairlineBorder()
                             Text(profile.name).lineLimit(1).help(profile.name)
                             Spacer(minLength: 0)
                             if profile.id == profiles.defaultID {
@@ -53,7 +80,8 @@ struct TerminalSettingsView: View {
                         }
                         .padding(.vertical, 3)
                     }
-                    .listStyle(.inset)
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                     .accessibilityLabel("Terminal profiles")
                     Divider()
                     HStack(spacing: 2) {
@@ -80,6 +108,7 @@ struct TerminalSettingsView: View {
                     .padding(6)
                 }
                 .frame(width: 185)
+                .background(ArtelTheme.sidebar)
                 Divider()
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
@@ -177,7 +206,7 @@ private struct GhosttySettingsHeader: View {
                             colors: agentThemeColors
                         )
                     }
-                    .popover(isPresented: $showingAgentThemePicker, arrowEdge: .bottom) {
+                    .adelPopover(isPresented: $showingAgentThemePicker, arrowEdge: .bottom) {
                         TerminalThemePickerPopover(
                             selectedPalette: .graphite,
                             selectedThemeName: agentThemeName,
@@ -214,12 +243,12 @@ private struct GhosttySettingsHeader: View {
                 } else if detectedConfigChecked {
                     Text("Config file not found (~/.config/ghostty/config or ~/Library/Application Support/com.mitchellh.ghostty/config).")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(ArtelTheme.amber)
                 }
                 if let configIssue, !configIssue.isEmpty {
                     Text(configIssue)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(ArtelTheme.amber)
                         .lineLimit(2)
                         .textSelection(.enabled)
                 }
@@ -270,7 +299,7 @@ private struct TerminalProfileEditor: View {
                                 colors: colors
                             )
                         }
-                        .popover(isPresented: $showingThemePicker, arrowEdge: .bottom) {
+                        .adelPopover(isPresented: $showingThemePicker, arrowEdge: .bottom) {
                             TerminalThemePickerPopover(
                                 selectedPalette: profile.palette,
                                 selectedThemeName: profile.themeName,
@@ -298,16 +327,12 @@ private struct TerminalProfileEditor: View {
                     }
                 }
                 Section {
-                    Picker("Shell", selection: $profile.shellPath) {
-                        Text("Login shell (\(cachedLoginShell))").tag(String?.none)
-                        Divider()
-                        if let path = profile.shellPath, !Self.shells.contains(path) {
-                            Text(path).tag(Optional(path))
-                        }
-                        ForEach(Self.shells, id: \.self) { Text($0).tag(Optional($0)) }
-                    }
+                    let extra = profile.shellPath.flatMap { Self.shells.contains($0) ? nil : [$0] } ?? []
+                    WindowPicker(title: "Shell", selection: $profile.shellPath, options:
+                        [.init(value: nil, title: "Login shell (\(cachedLoginShell))")] +
+                        (extra + Self.shells).map { .init(value: $0, title: $0) }, showsLabel: true)
                     if isShellUnavailable {
-                        Text("Shell unavailable. Adel will use your login shell.").foregroundStyle(.orange)
+                        Text("Shell unavailable. Adel will use your login shell.").foregroundStyle(ArtelTheme.amber)
                     }
                     Toggle("Use Option as Meta", isOn: $profile.optionAsMeta)
                         .help("Turn off to type special characters with the Option key.")
@@ -316,7 +341,8 @@ private struct TerminalProfileEditor: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            .formStyle(.grouped)
+            .windowForm()
+            .padding(16)
         }
         .task(id: shellCheckKey) {
             await refreshShellStatus()
@@ -410,10 +436,11 @@ private struct ThemeButtonLabel: View {
                 Rectangle().fill(colors.accent).frame(width: 6, height: 12)
                 Rectangle().fill(colors.foreground).frame(width: 4, height: 12)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 3))
-            .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(ArtelTheme.hairlineStrong))
-            Text(title).lineLimit(1)
-            Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
+            .clipped()
+            .hairlineBorder()
+            Text(title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+            Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ArtelTheme.workspaceSecondary).fixedSize()
         }
     }
 }
@@ -427,6 +454,7 @@ private struct TerminalThemePickerPopover: View {
     let onSelectTheme: (String) -> Void
 
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
 
     private static let indexedThemes: [(theme: GhosttyThemeDefinition, lowerName: String)] =
         GhosttyThemeCatalog.allThemes.map { ($0, $0.name.lowercased()) }
@@ -442,18 +470,9 @@ private struct TerminalThemePickerPopover: View {
         let isQueryEmpty = trimmedQuery.isEmpty
         let themes = filteredThemes(for: trimmedQuery)
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search \(GhosttyThemeCatalog.allThemes.count) themes…", text: $query)
-                    .textFieldStyle(.plain)
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(8)
+            SidebarSearchField(placeholder: "Search \(GhosttyThemeCatalog.allThemes.count) themes…",
+                               text: $query, focus: $searchFocused)
+                .padding(WindowMetrics.controlSpacing)
             Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
@@ -513,8 +532,8 @@ private struct TerminalThemePickerPopover: View {
                     Rectangle().fill(colors.green).frame(width: 5, height: 14)
                     Rectangle().fill(colors.foreground).frame(width: 4, height: 14)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 3))
-                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(ArtelTheme.hairlineStrong))
+                .clipped()
+                .hairlineBorder()
                 Text(title).lineLimit(1)
                 Spacer(minLength: 4)
                 if let tag {
@@ -524,10 +543,10 @@ private struct TerminalThemePickerPopover: View {
                     Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(ArtelTheme.accent)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 5).fill(selected ? ArtelTheme.selection : Color.clear))
+            .background(selected ? ArtelTheme.selection : Color.clear)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -555,8 +574,8 @@ private struct TerminalSample: View {
         .foregroundStyle(colors.foreground)
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, minHeight: 105, alignment: .leading)
-        .background(colors.background, in: .rect(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(ArtelTheme.hairline))
+        .background(colors.background)
+        .hairlineBorder(ArtelTheme.hairline)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Terminal preview")
     }

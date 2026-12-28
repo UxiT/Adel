@@ -10,44 +10,43 @@ struct NoTaskWindow: View {
     @State private var files: [URL] = []
     @State private var selectedFile: URL?
     @State private var loadGeneration = 0
+    @State private var refreshID = 0
 
     var body: some View {
         Group {
             if let archive = model.noTask(archiveID), let project = model.project(archive.projectID) {
-                VStack(spacing: 0) {
-                    HSplitView {
-                        overview(archive)
-                            .frame(minWidth: 430, idealWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
-                            .layoutPriority(1)
-                        filesPane(archive)
-                            .frame(minWidth: 360, idealWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                HSplitView {
+                    overview(archive)
+                        .frame(minWidth: 430, idealWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
+                        .layoutPriority(1)
+                    filesPane(archive)
+                        .frame(minWidth: 360, idealWidth: 430, maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .onAppear { load(archive) }
                 .navigationTitle(archive.title)
-                .navigationSubtitle("\(project.name) · session without a task, archive kept for 7 days")
                 .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
+                    TaskWindowHeader(project: project, title: "Session Archive", subtitle: "Kept for 7 days") {
+                        Button {
+                            refreshID += 1
+                            load(archive)
+                        } label: {
+                            Label("Refresh", systemImage: "arrow.clockwise").labelStyle(.iconOnly)
+                        }
+                        .help("Reload archive events and files")
                         Button { NSWorkspace.shared.open(archive.directory) } label: {
-                            Label("Archive Folder", systemImage: "folder")
+                            Label("Archive Folder", systemImage: "folder").labelStyle(.iconOnly)
                         }
                         .help("Open the archive folder in Finder")
-                    }
-                    ToolbarSpacer(.fixed, placement: .primaryAction)
-                    ToolbarItem(placement: .primaryAction) {
                         Button { model.convertNoTask(archive) } label: {
                             Label("Add to Board", systemImage: "plus.square.on.square").labelStyle(.titleAndIcon)
                         }
-                        .buttonStyle(.glassProminent)
+                        .buttonStyle(WindowButtonStyle(prominent: true))
                         .help("Create a numbered task, keeping the history and files")
                     }
                 }
             } else {
-                ContentUnavailableView {
-                    Label("Session Archive Not Found", systemImage: "archivebox")
-                } description: {
-                    Text("Archives of sessions without a task are kept for 7 days.")
-                } actions: {
+                WindowEmptyState(title: "Session Archive Not Found", symbol: "archivebox",
+                                 detail: "Archives of sessions without a task are kept for 7 days.") {
                     Button("Close Window") { dismissWindow(id: TaskWindowScene.id) }
                 }
             }
@@ -55,14 +54,10 @@ struct NoTaskWindow: View {
     }
 
     private func overview(_ archive: ArtelTask) -> some View {
-        let replies = events.filter { $0.name == "Stop" }.compactMap { event in
-            event.lastAssistantMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
-        }.filter { !$0.isEmpty }
-        let tools = events.filter { $0.name == "PreToolUse" }
         return ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(archive.title).font(.title2.weight(.semibold))
+                    Text(archive.title).font(WindowMetrics.documentTitle)
                     Text("Updated \(archive.updated.formatted(date: .abbreviated, time: .shortened))")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -75,40 +70,7 @@ struct NoTaskWindow: View {
                     }
                 }
 
-                section("What Was Done") {
-                    if let reply = replies.last {
-                        if replies.count > 1 {
-                            Text("Agent's last reply · replies in total: \(replies.count)")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        MarkdownPreview(text: reply)
-                    } else {
-                        Text("The text of the final reply wasn't saved in the agent's events. The available actions are listed below, and the full session files are on the right.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-
-                if !tools.isEmpty {
-                    section("Agent Actions · \(tools.count)") {
-                        ForEach(Array(tools.suffix(8).enumerated()), id: \.offset) { _, event in
-                            HStack(alignment: .top, spacing: 7) {
-                                Image(systemName: "wrench.and.screwdriver")
-                                    .font(.caption).foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(event.toolName ?? "Tool").font(.callout.weight(.medium))
-                                    if let summary = event.toolSummary {
-                                        Text(summary).font(.caption).foregroundStyle(.secondary)
-                                            .lineLimit(3).textSelection(.enabled)
-                                    }
-                                }
-                            }
-                        }
-                        if tools.count > 8 {
-                            Text("Showing the last 8 actions. All events are in the JSONL file on the right.")
-                                .font(.caption).foregroundStyle(.tertiary)
-                        }
-                    }
-                }
+                SessionOutputSummary(events: events, showRawLogsHint: true)
             }
             .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -144,12 +106,13 @@ struct NoTaskWindow: View {
                 }
             }
             .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .frame(minHeight: 150, idealHeight: 220, maxHeight: 280)
             Divider()
-            NoTaskFilePreview(url: selectedFile)
+            SessionFilePreview(url: selectedFile, refreshID: refreshID)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.35))
+        .background(ArtelTheme.sidebar)
     }
 
     private func load(_ archive: ArtelTask) {
@@ -175,8 +138,113 @@ struct NoTaskWindow: View {
     }
 }
 
-private struct NoTaskFilePreview: View {
+struct SessionOutputSummary: View {
+    let events: [HookEvent]
+    var showRawLogsHint = false
+    var onOpenLogs: (() -> Void)? = nil
+
+    var body: some View {
+        let replies = events.filter { $0.name == "Stop" }.compactMap { event in
+            event.lastAssistantMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty }
+        let tools = events.filter { $0.name == "PreToolUse" }
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("What Was Done").font(.headline)
+                if let reply = replies.last {
+                    if replies.count > 1 {
+                        Text("Agent's last reply · replies in total: \(replies.count)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    MarkdownPreview(text: reply)
+                } else {
+                    Text(showRawLogsHint
+                         ? "The text of the final reply wasn't saved in the agent's events. The available actions are listed below, and the full session files are on the right."
+                         : "No final reply captured yet. Captured tool actions and logs appear as the session runs.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+
+            if !tools.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Agent Actions · \(tools.count)").font(.headline)
+                    ForEach(Array(tools.suffix(8).enumerated()), id: \.offset) { _, event in
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: "wrench.and.screwdriver")
+                                .font(.caption).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(event.toolName ?? "Tool").font(.callout.weight(.medium))
+                                if let summary = event.toolSummary {
+                                    Text(summary).font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(3).textSelection(.enabled)
+                                }
+                            }
+                        }
+                    }
+                    if tools.count > 8 {
+                        HStack(spacing: 8) {
+                            Text("Showing the last 8 actions.")
+                                .font(.caption).foregroundStyle(.tertiary)
+                            if let onOpenLogs {
+                                Button("View full logs") { onOpenLogs() }
+                                    .buttonStyle(WindowLinkStyle())
+                                    .font(.caption)
+                            } else if showRawLogsHint {
+                                Text("All events are in the JSONL file on the right.")
+                                    .font(.caption).foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct SessionLogsBrowser: View {
+    let files: [URL]
+    let baseDirectory: URL
+    var refreshID: Int = 0
+    @State private var selectedFile: URL?
+
+    var body: some View {
+        HSplitView {
+            List(selection: $selectedFile) {
+                ForEach(files, id: \.self) { url in
+                    Label(relativePath(url), systemImage: "doc.text")
+                        .font(.callout)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .tag(url)
+                        .contextMenu {
+                            Button("Open") { NSWorkspace.shared.open(url) }
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                        }
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .frame(minWidth: 180, idealWidth: 230, maxWidth: 320, maxHeight: .infinity)
+            SessionFilePreview(url: selectedFile, refreshID: refreshID)
+                .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { selectDefaultIfNeeded() }
+        .onChange(of: files) { _, _ in selectDefaultIfNeeded() }
+    }
+
+    private func selectDefaultIfNeeded() {
+        if let selected = selectedFile, files.contains(selected) { return }
+        selectedFile = files.first { $0.lastPathComponent.hasSuffix("-events.jsonl") } ?? files.first
+    }
+
+    private func relativePath(_ url: URL) -> String {
+        url.path.replacingOccurrences(of: baseDirectory.path + "/", with: "")
+    }
+}
+
+struct SessionFilePreview: View {
     let url: URL?
+    var refreshID: Int = 0
     @State private var content = ""
     @State private var truncated = false
     @State private var loadGeneration = 0
@@ -205,7 +273,7 @@ private struct NoTaskFilePreview: View {
                     if truncated {
                         Text("Showing the first 1 MB of the file. Open it in another app to see all of it.")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(ArtelTheme.amber)
                             .padding(.horizontal, 12)
                             .padding(.top, 8)
                             .padding(.bottom, 4)
@@ -217,14 +285,25 @@ private struct NoTaskFilePreview: View {
         }
         .onAppear(perform: load)
         .onChange(of: url) { _, _ in load() }
+        .onChange(of: refreshID) { _, _ in load() }
+    }
+
+    nonisolated private static func decodeUTF8Prefix(_ data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) { return text }
+        for drop in 1...min(3, data.count) {
+            if let text = String(data: data.dropLast(drop), encoding: .utf8) { return text }
+        }
+        return nil
     }
 
     private func load() {
         loadGeneration += 1
         let generation = loadGeneration
-        content = ""
-        truncated = false
-        guard let url else { return }
+        guard let url else {
+            content = ""
+            truncated = false
+            return
+        }
         Task {
             let result = await Task.detached(priority: .userInitiated) { () -> (String, Bool) in
                 let limit = 1_000_000
@@ -233,11 +312,17 @@ private struct NoTaskFilePreview: View {
                 try? handle?.close()
                 let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
                 let isTruncated = size > UInt64(limit)
-                var text = String(data: data, encoding: .utf8)
+                var text = Self.decodeUTF8Prefix(data)
                     ?? "Text preview isn't available. Open the file in another app."
-                if url.lastPathComponent == "task.md", text.hasPrefix("---\n"),
-                   let end = text.range(of: "\n---\n", range: text.index(text.startIndex, offsetBy: 4)..<text.endIndex) {
-                    text = String(text[end.upperBound...]).trimmingCharacters(in: .newlines)
+                if url.lastPathComponent == "task.md" {
+                    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+                    if normalized.hasPrefix("---\n") {
+                        let rest = normalized.dropFirst(4)
+                        if let end = rest.range(of: "\n---\n")
+                            ?? (rest.hasSuffix("\n---") ? rest.range(of: "\n---", options: .backwards) : nil) {
+                            text = String(rest[end.upperBound...]).trimmingCharacters(in: .newlines)
+                        }
+                    }
                 }
                 return (text, isTruncated)
             }.value

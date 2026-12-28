@@ -4,18 +4,55 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
 
+    @FocusState private var focusedTab: String?
     @AppStorage("settings.tab") private var tab = "general"
 
     var body: some View {
-        TabView(selection: $tab) {
-            GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
-            TerminalSettingsView().tabItem { Label("Terminal", systemImage: "apple.terminal") }.tag("terminal")
-            NotificationSettingsView().tabItem { Label("Notifications", systemImage: "bell") }.tag("notifications")
-            FontSettingsView().tabItem { Label("Fonts", systemImage: "textformat.size") }.tag("fonts")
-            LimitsSettingsView().tabItem { Label("Limits", systemImage: "gauge.with.dots.needle.50percent") }.tag("limits")
-            TemplateSettingsView().tabItem { Label("Templates", systemImage: "text.badge.star") }.tag("templates")
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                section("general", "General")
+                section("terminal", "Terminal")
+                section("notifications", "Notifications")
+                section("fonts", "Fonts")
+                section("network", "Network")
+                section("limits", "Limits")
+                section("templates", "Templates")
+            }
+            .background(alignment: .bottom) {
+                Rectangle().fill(ArtelTheme.hairline).frame(height: 1)
+            }
+            .padding(.horizontal, WindowMetrics.sidebarInset)
+            Group {
+                switch tab {
+                case "terminal": TerminalSettingsView()
+                case "notifications": NotificationSettingsView()
+                case "fonts": FontSettingsView()
+                case "network": NetworkSettingsView(settings: model.state.settings.network)
+                case "limits": LimitsSettingsView()
+                case "templates": TemplateSettingsView()
+                default: GeneralSettings()
+                }
+            }
+            .padding(tab == "terminal" ? 0 : 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .scenePadding(.minimum)
+        .frame(height: 626)
+    }
+
+    private func section(_ id: String, _ title: String) -> some View {
+        let selected = id == tab
+        return Button { tab = id; focusedTab = id } label: {
+            Text(title)
+                .font(WindowMetrics.label)
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(WindowTabStyle(selected: selected))
+        .focused($focusedTab, equals: id)
+        .focusEffectDisabled()
+        .hairlineBorder(focusedTab == id && !selected ? ArtelTheme.hairlineStrong : .clear)
+        .accessibilityLabel(title)
     }
 }
 
@@ -35,6 +72,12 @@ private struct GeneralSettings: View {
                 toolRow("codex", detected: model.codexPath, version: model.codexVersion,
                         override: Binding(get: { model.state.settings.codexPath ?? "" },
                                           set: { model.state.settings.codexPath = $0.isEmpty ? nil : $0 }))
+                toolRow("agy", detected: model.agyPath, version: model.agyVersion,
+                        override: Binding(get: { model.state.settings.agyPath ?? "" },
+                                          set: { model.state.settings.agyPath = $0.isEmpty ? nil : $0 }))
+                toolRow("gemini", detected: model.geminiPath, version: model.geminiVersion,
+                        override: Binding(get: { model.state.settings.geminiPath ?? "" },
+                                          set: { model.state.settings.geminiPath = $0.isEmpty ? nil : $0 }))
                 toolRow("tmux", detected: model.tmuxPath.map { $0 + (model.usingBundledTmux ? " (built-in)" : "") },
                         version: model.tmuxVersion,
                         override: Binding(get: { model.state.settings.tmuxPath ?? "" },
@@ -44,33 +87,26 @@ private struct GeneralSettings: View {
                 Button("Check Again") { Task { await model.recheckTools() } }
             }
             Section {
-                ForEach(model.agents, id: \.agentID) { agent in
+                ForEach(model.installedBuiltIns, id: \.agentID) { agent in
                     let enabled = model.state.settings.isAgentEnabled(agent.agentID)
                     LabeledContent {
-                        Picker("Default Model", selection: Binding(
-                            get: { model.state.settings.defaultModels[agent.agentID] ?? nil },
-                            set: { model.state.settings.defaultModels[agent.agentID] = $0 })) {
-                            ForEach(agent.models) { m in Text(m.title).tag(m.id) }
-                        }
-                        .labelsHidden()
-                        .fixedSize()
+                        WindowPicker(title: "Default Model", selection: Binding(
+                            get: { model.state.settings.defaultModels[agent.agentID] },
+                            set: { model.state.settings.defaultModels[agent.agentID] = $0 }
+                        ), options: agent.models.map { .init(value: $0.id, title: $0.title) })
                         .disabled(!enabled)
                         .help("Default model for \(agent.displayName)")
                     } label: {
                         Toggle(agent.displayName, isOn: Binding(
                             get: { enabled },
                             set: { model.state.settings.setAgentEnabled(agent.agentID, $0) }))
-                            .toggleStyle(.checkbox)
-                            .disabled(enabled && model.state.settings.enabledAgentIDs.count == 1)
+                            .disabled(enabled && model.enabledAgents.count == 1)
                     }
                 }
-                Picker("Default Agent", selection: Binding(
-                    get: { model.state.settings.effectiveDefaultAgentID },
-                    set: { model.state.settings.defaultAgentID = $0 == ClaudeCodeAgent.id ? nil : $0 })) {
-                    ForEach(model.enabledAgents, id: \.agentID) { agent in
-                        Text(agent.displayName).tag(agent.agentID)
-                    }
-                }
+                WindowPicker(title: "Default Agent", selection: Binding(
+                    get: { model.suggestedAgentID },
+                    set: { model.state.settings.defaultAgentID = $0 == ClaudeCodeAgent.id ? nil : $0 }
+                ), options: model.enabledAgents.map { .init(value: $0.agentID, title: $0.displayName) }, showsLabel: true)
             } header: {
                 Text("AI Agents")
             } footer: {
@@ -94,14 +130,14 @@ private struct GeneralSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
+        .windowForm()
     }
 
     private func toolRow(_ name: String, detected: String?, version: String?, override: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Image(systemName: detected == nil ? "xmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(detected == nil ? .red : .green)
+                    .foregroundStyle(detected == nil ? ArtelTheme.crimson : ArtelTheme.emerald)
                 Text(name).bold()
                 Text(detected.map { "\($0)  \(version ?? "")" } ?? "not found")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
@@ -135,7 +171,7 @@ private struct NotificationSettingsView: View {
             }
             .disabled(!model.state.settings.notifications.enabled)
         }
-        .formStyle(.grouped)
+        .windowForm()
     }
 }
 
@@ -170,7 +206,7 @@ struct ExcalidrawAddonRow: View {
                 LabeledContent("Excalidraw") {
                     HStack {
                         if case .failed(let message) = addon.state {
-                            Text("Download failed: \(message)").foregroundStyle(.red).lineLimit(2)
+                            Text("Download failed: \(message)").foregroundStyle(ArtelTheme.crimson).lineLimit(2)
                         } else {
                             Text("not installed — view only").foregroundStyle(.secondary)
                         }

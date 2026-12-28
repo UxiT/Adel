@@ -15,7 +15,7 @@ The main goal is to see, in one window, all running agent sessions, which of the
 | Task | A prompt with attachments: an `.md` file plus a task folder |
 | Session | A pane in the workspace: a terminal running an agent (`claude`, `kimi`, `codex`) inside tmux |
 | Terminal | A pane running the operator's login shell inside tmux: no agent, status, task or archive |
-| Agent | A coding CLI agent: Claude Code, Kimi Code, Codex CLI |
+| Agent | Claude Code, Kimi Code, Codex CLI, Antigravity, Gemini CLI or a custom CLI |
 
 ---
 
@@ -31,7 +31,7 @@ The main goal is to see, in one window, all running agent sessions, which of the
   - base branch for task worktrees and diff (defaults to the repository's current branch);
   - agent permission mode (`auto` by default);
   - default model (optional);
-  - **keep `.artel/` in git**: yes by default (committed); option "add `.artel/` to `.gitignore`".
+  - **keep `.artel/` in git**: off by default for new projects (`.artel/.gitignore` contains `*` so `.artel/` ignores itself locally without modifying the project's `.gitignore`); existing projects with tracked `.artel/` files enable it automatically and can toggle it in Project Settings.
 
 ### 2.2. Adding a project
 1. The operator picks a folder (or drags a folder into the window).
@@ -74,9 +74,9 @@ Files of old tasks (`plan.md`, `progress.md`, `comments.md`, `review.md`, `testi
 **Sessions without a task:** on launch, an archive `.artel/no-task/<session-id>/` is created with the same `task.md`, `history.jsonl` and `logs/`. The first non-empty line of the first prompt (up to 80 characters) becomes the title of the session and the archive; later prompts don't change it. The events JSONL is copied on every hook, the agent's native transcript at turn boundaries and on close. Archives live for 7 days after their last update; cleanup runs on every read and write of `no-task/`, and active sessions are never removed. The operator can add an archive to the board: the folder moves to `.artel/tasks/<ID>-<slug>/`, gets the project's next number and status `done`, the first prompt stays as the `task.md` body, and history and logs are kept. If the session is still running, further logs go to the new task's folder. The archive can be turned off: the "Archive for 7 days" checkbox in the New Session window (its default comes from the "Sessions Without a Task" section of Settings; ⌘T takes the value from Settings) and the "Save to Archive" item in the card menu. Without the archive nothing is written to `no-task/`, the title from the first prompt is still set, and an archive already written lives out its 7 days. The archive costs no agent tokens: the app does the copying, and the folder is not passed to the agent.
 
 **`.artel/` and git:**
-- By default `.artel/` is committed to the repository. Project Settings has the option "add `.artel/` to `.gitignore`".
-- `logs/` and the temporary `no-task/` are never committed: the app creates `.artel/.gitignore` with `tasks/*/logs/` and `no-task/`.
-- **The operator decides when to commit `.artel/`.** There are no automatic commits. The app has a "Commit Tasks" action (in the task list and at the project level, shortcut `⌥⌘S`) with an indicator "uncommitted changes in `.artel/`". The commit is made in the main working copy and only for `.artel/` paths (`git commit --only -- .artel/`), leaving the operator's other changes untouched; the message is prefilled with a list of changes (`artel: ADEL-12 → in-progress, ADEL-14 created`) and can be edited before committing.
+- By default new projects keep `.artel/` out of git (`storeArtelInGit = false`): `.artel/.gitignore` contains `*`, so `.artel/` ignores itself locally without touching the repository's `.gitignore`. If an added repository already tracks `.artel/`, the setting turns on automatically; it can be toggled in Project Settings.
+- When `Keep .artel/ in git` is enabled, `.artel/.gitignore` lists `tasks/*/logs/` and `no-task/` so logs and temporary archives are never committed.
+- **The operator decides when to commit `.artel/`.** There are no automatic commits. The app has a "Commit Tasks" action (in the project menu and sidebar indicator, shortcut `⌥⌘S`) with an indicator "uncommitted changes in `.artel/`". The commit is made in the main working copy and only for `.artel/` paths (`git commit --only -- .artel/`), leaving the operator's other changes untouched; the message is prefilled with a list of changes (`artel: ADEL-12 → in-progress, ADEL-14 created`) and can be edited before committing.
 - In task worktrees `.artel/` is excluded via `git sparse-checkout`, so the agent doesn't edit a stale copy of the task files.
 
 ### 3.2. `task.md` format
@@ -89,37 +89,22 @@ project: artel
 status: in-progress
 agent: claude
 model: opus
-branch: artel/ADEL-12-login-form
-worktree: ~/.artel/worktrees/artel/ADEL-12
-sessions: [s-3f2a]
 created: 2026-11-05T10:12:00Z
 updated: 2026-11-05T14:40:00Z
 ---
 
-## What to do
-...
-
-## Context
-...
-
-## References
+Implement the login form with email/password validation.
 - @src/auth/session.ts
 - https://example.com/design
 - ![mockup](attachments/login.png)
-
-## Acceptance criteria
-- [ ] ...
-
-## Constraints
-- ...
 ```
 
-Leave `model` empty to choose it at launch. Only tasks with a worktree have `branch` and `worktree` fields.
+Leave `model` empty to choose it at launch. Local runtime metadata (`branch`, `worktree`, `sessions`) is stored in `state.json` (`AppState.taskRuntime`) rather than written into `task.md` so task files stay portable and free of machine-local paths; legacy `task.md` files that still contain those keys are read and migrated on load.
 
-**The task text is the prompt.** The sections are an editor template, not separate fields. All links and references go directly into the text:
+**The task text is the prompt.** New tasks start with a blank prompt by default (a structured Markdown template can be inserted on demand or configured in Settings → Templates). All links and references go directly into the text:
 - project files: `@path` (autocompletion over project files);
 - URLs: as is;
-- images/files: drag-and-drop into the editor → copied into `attachments/` → a link is inserted.
+- images/files: drag-and-drop or paste (`⌘V` for screenshots) into the editor → saved into `attachments/` → a relative link (`![name](attachments/name)`) is inserted.
 
 Unknown frontmatter keys are kept as is. Keys of the former cycle (`priority`, `depends_on`, `review`, `testing`, `iteration`, `awaiting_agent`, `merge_conflict`) are read without errors and dropped on the next write.
 
@@ -133,13 +118,12 @@ Unknown frontmatter keys are kept as is. Keys of the former cycle (`priority`, `
 | any → any | the operator | status menu, dragging the card on the board |
 | `* → done` for a task with a worktree | the operator | dialog: stop sessions, remove the worktree, delete the branch (only if already merged: `git branch -d`) |
 
-Statuses of the former cycle are read as follows: `plan`, `plan-review`, `review`, `testing` → `in-progress`; `cancelled` → `done`.
+Statuses of the former cycle are read as follows: `plan`, `plan-review`, `review`, `testing` → `in-progress`; `cancelled` → `done`. Tasks can be moved to the Trash individually (task menu or Task window `…` menu), and completed tasks without active sessions or worktrees can be cleared in bulk from the `Done` column header.
 
 ### 3.4. Launch
-A task can be dragged into the workspace (or `⌘R`) if it is not closed and is not currently running in another session. The launch dialog:
-- model, if the task doesn't specify one (with an option to save it to the task);
-- **"Separate git worktree"**: a checkbox, the last choice is remembered; a task that already has a worktree always uses it. In a project without git there is no checkbox: the task runs in the project folder;
-- for an existing session: clearing the context (see 4.4).
+A new task can be created and launched in one step from the New Task composer (`⌘N`): write the prompt (title is optional and derived from the first non-empty line if left blank), attach files or paste screenshots (`⌘V`), pick agent/model/permissions/worktree/split, and press **Create & Launch** (`⌘↩`) or **Add to Queue** (`⇧⌘↩`).
+
+An existing queued task can be launched via `⌘R`, the card's hover play button, the Task window's "Start Coding" button, or by dragging it into the workspace (if it is not closed and is not currently running). The launch dialog lets the operator pick or override agent, model, permissions, **"Separate git worktree"** (remembered; tasks that already have a worktree always reuse it), split placement for new sessions, and context clearing for existing sessions. Launching a task in a new session switches directly to `Workspace` and focuses the new pane.
 
 The first message to the agent is the prompt wrapper from Settings (§6) plus the text of `task.md`. Relaunching a task (in the same or a new session) sends it again.
 
@@ -152,28 +136,30 @@ The first message to the agent is the prompt wrapper from Settings (§6) plus th
 
 ## 4. Interface
 
-The sidebar switches between Workspace, Projects, Tasks and Agents (`⌥⌘1…4`). Use `⌃⌘S` to hide or show it.
+Use the text tabs at the top of the sidebar to switch between Workspace, Projects, Tasks and Agents (`⌥⌘1…4`). The active tab is underlined. The sidebar keeps its width as you switch tabs. Each tab shows its own controls and list below the tabs. In Workspace, the tabs sit directly above the session search field. Use `⌃⌘S` to hide or show the sidebar.
 
 ### 4.1. Overall layout
 
 - Workspace groups live sessions by project. The sidebar can also show archived sessions and tasks without a session. The project rows are collapsible. Search across tabs with `⇧⌘K` and press Return to open a matching session.
 - The toolbar contains the project, tabs, waiting count, Decision Inbox disclosure, Quick Terminal toggle and a Git changes button where available.
 - The main area contains resizable agent and terminal panes in a single split tree per tab. The footer shows the branch or folder, agent and context usage for the focused pane. Subscription limits appear at the bottom of the sidebar.
+- Agent Board in Agents connects open agent sessions across tabs by agent, project and status. Hover over a card or focus it with the keyboard to trace its connections. Select a card to open its session or choose from several sessions. Review opens the project's oldest pending question, permission request or error. Narrow layouts wrap the cards and hide the lines.
 
-### 4.2. Task list (left)
-- One list across all projects, **grouped by project**; within a group, sorted by status (in funnel order, active first), then by modification time (newest first).
-- Filters: project (multi-select), status (multi-select); search by title and text.
-- Task row: ID, title, status (colored badge), "in session" / "waiting for reply" indicator, a branch icon if the task has a worktree.
-- New task: the "New Task" toolbar button (and `⌘N`) opens a compact sheet with a draft: title, project (defaults to that of the selected task/session), agent, model, text. "Create" (`⌘⏎` or ⏎ in the title) creates the task in `new` and opens its window; "Cancel" (`Esc`) closes without creating.
-- A single click selects a task; a double-click or ⏎ opens it in a separate (non-modal) task window.
+### 4.2. Tasks section
+- The sidebar has a "New Task" button (`⌘N`), a search field and a status/project filter menu. It lists sessions waiting for you, projects, unassigned live sessions and a collapsible seven-day session archive. Click a project to filter the board, `⌘`-click to select multiple projects or hover and click `+` to create a task in that project.
+- **Board (center):** Kanban columns matching the active status filter (`New`, `In Progress`, `Done` by default), with `+` in the `New` column header and a bulk "Clear Done" trash action in the `Done` column header. Cards show project badge, task ID, worktree badge, title, prompt snippet, agent/session activity, and a hover quick-launch / go-to-session button.
+- New task: "New Task" (or `⌘N`) opens the 1-step composer supporting optional title, prompt with `@path` completion, drag-and-drop files and `⌘V` pasted screenshots, agent/model/permissions/worktree/split selection, **Create & Launch** (`⌘↩`), and **Add to Queue** (`⇧⌘↩`).
+- A single click selects a card; a double-click or ⏎ opens it in a separate (non-modal) task window.
 
 ### 4.3. Workspace (center)
 - Each tab is a **tree of splits**: every pane is an agent session or a terminal. A new pane splits the focused one: to the right, below, or along its longer side ("Auto": side by side while the pane is at least 1.6 times wider than tall). The choice is in the New Session window ("Auto split", "Split right" or "Split below"), in the pane’s actions menu, and in the commands `⌘D` (terminal on the right) / `⇧⌘D` (terminal below). Without a focused pane in the tab, the whole tab is split.
 - **Resize** by dragging the gap between two panes (each side keeps a minimum size); a double click on the gap splits it evenly; "Equalize Pane Sizes" evens the whole tab. Closing a pane gives its room to its sibling. The tree is saved with the tab; tabs saved before splits existed become an even grid (one row up to three panes, then rows of ⌈√n⌉).
 - **Quick Terminal** (`⇧⌘J` or the toolbar button) opens a shell using the same automatic split as any new pane. Each tab remembers one such shell. The shortcut toggles its visibility, and × hides it. Its sibling takes the available space while the shell is hidden. Restoring it keeps its split position, size ratio, Ghostty surface and tmux process. Choose “Use as Quick Terminal” in a terminal's menu to assign the shortcut to that pane in place. Older tabs restore their bottom terminal as a regular split.
 - **Terminals** opened from the sidebar, the project menu or `` ⌃` `` start the selected profile’s shell in the focused pane's folder (a task's worktree) or the project folder. A terminal lives in tmux like an agent: it survives quitting the app; if its tmux session is gone, a fresh shell starts in the same folder. `exit` closes the pane; `⌘W` closes it at once while only the shell runs, and asks when a program is still running in it. Terminals don't take tasks, don't count in the session counters and are not archived. `⌘T` repeats the last pane opened: a terminal by default and after a terminal, a session with the same project, agent, model and permissions after an agent session. `⇧⌘T` opens the New Session window, where you can choose Agent or Terminal. Click the working folder to open it in Finder. In Agent mode, type an optional first message and choose the agent, model and permissions below it. In Terminal mode, choose the profile and check its shell. Press `⌘↩` to launch or `Esc` to cancel.
+- **Terminal folders** in pane headers and the workspace footer follow the current working directory of each running terminal. A fresh shell still starts in the original launch folder.
+- **Terminal names** start as `Terminal`, `Terminal 2` and so on. When you run an agent inside a terminal, Adel uses the first non-empty line of its first detected prompt, up to 80 characters. It accepts a prompt hook or a submitted message visible in Claude Code, Codex CLI or Kimi Code after Return. A custom name or a title already assigned to the terminal survives later prompts and app restarts.
 - **File links** in terminals and agent output open in the project editor with `⌘`-click. Directories are revealed in Finder. Relative paths resolve first in the current tmux pane directory, then in the session’s starting folder and the project root.
-- **Terminal profiles** live in Settings → Terminal. Graphite matches the Workspace background. Ocean switches between pale blue and navy with the macOS appearance. Paper stays warm white in both modes. New installations use Ocean by default. Each profile has a name, shell, color scheme, optional monospaced font override and Option-as-Meta setting. A missing shell falls back to the login shell. The New Terminal with Profile menu in the sidebar opens a chosen profile directly. Quick splits and the Terminal button use the default profile, while `⌘T` repeats the last launch profile. Changing the default leaves existing panes alone. The profile menu in a pane’s header switches profiles. A running shell keeps its process until it exits. Colors, font and keyboard settings update in place. Deleting a profile reassigns its panes and repeat shortcut to the remaining default. Agent sessions follow the macOS appearance with the Workspace theme unless a custom agent theme or Ghostty configuration overrides it.
+- **Terminal profiles** live in Settings → Terminal. Graphite matches the Workspace background. Ocean switches between pale blue and navy with the macOS appearance. Paper stays warm white in both modes. New installations use Ocean by default. Each profile has a name, shell, color scheme, optional monospaced font override and Option-as-Meta setting. A missing shell falls back to the login shell. The New Terminal with Profile menu in the sidebar opens a chosen profile directly. Quick splits and the Terminal button use the default profile, while `⌘T` repeats the last launch profile. Changing the default leaves existing panes alone. To switch an open terminal’s profile, focus its pane and choose a profile under Focused terminal in Settings → Terminal. The terminal’s sidebar menu also offers this choice. A running shell keeps its process until it exits. Colors, font and keyboard settings update in place. Deleting a profile reassigns its panes and repeat shortcut to the remaining default. Agent sessions follow the macOS appearance with the Workspace theme unless a custom agent theme or Ghostty configuration overrides it.
 - Keyboard: `⌘1…⌘9` go to the panes in reading order, `⌥⌘←/→/↑/↓` to the neighbouring pane.
 - **Tabs**: the operator creates tabs and moves sessions between them by dragging (onto the tab title). Closing a tab force-terminates all its sessions; if any of them are active, the app asks for confirmation first.
 - **Expand a session** to fill the whole workspace and collapse it back.
@@ -196,15 +182,19 @@ The sidebar switches between Workspace, Projects, Tasks and Agents (`⌥⌘1…4
 If the session is busy, the drop is refused (with a hint).
 
 ### 4.5. Task window
-Laid out like an issue page. The toolbar holds the task ID and project, a "…" menu (task folder, task.md, copy the ID, folder path or branch), "Code" and "Start Coding" (launch; "Go to Session" while a session runs). The page column: "Created <date> in <project>", the title, the text (rendered; "Edit" opens the editor with drag-and-drop of files), the task's files above a dashed drop zone (click to pick files), and under a split the tabs "History N" (an activity feed from `history.jsonl`: entries of one actor close in time share an avatar; status changes, branch and model show under a vertical bar) and, for a task with a worktree, "Code Changes" (diff). The right column lists fields one under another: status (a coloured pill that opens the status menu), session, agent, model, working copy (branch and base), project, created, modified and a link to the task folder.
+Laid out like an issue page. The toolbar holds the task ID and project, a "…" menu (task folder, task.md, copy ID/path/branch, duplicate, delete to Trash), "Code" and "Start Coding" (launch; "Go to Session" while a session runs). The page column: the title, the prompt text (rendered; "Edit" opens the editor with `@path` project-file completion, drag-and-drop of files, and `⌘V` screenshot paste), the task's files above a dashed drop zone (click to pick files), and under a split the activity tabs: **Output** (latest agent reply and recent tool actions from captured hook events), **Code Changes** (branch diff when the task has a worktree, or labeled shared working tree while running in-progress in a git repo), **Logs** (built-in viewer for captured JSONL/transcript files), and **History** (lifecycle timeline from `history.jsonl`). The right column lists fields one under another: status (a colour-coded selector), session, agent, model, working copy (branch and base), created, modified and a link to the task folder.
 
 ### 4.6. Notifications
 macOS system notifications: the agent is waiting for a reply, waiting for permission, finished its turn, error. Clicking a notification focuses the session. The Dock icon badge = the number of sessions waiting for a reply. Everything can be turned off in Settings (per event type).
 
 ### 4.7. Subscription limits
-The Workspace sidebar shows the first available limit for each selected agent (**Claude**, **Kimi** and **Codex**) with a 12-segment meter and the percentage used. The other sections show both main windows in the status bar when space allows. Click the limits to see every window, reset times and available plan names. Additional windows can include Claude's Opus and Sonnet weeks, Kimi's monthly total and model-specific Codex limits.
+The Workspace sidebar shows the first available limit for each selected agent (**Claude**, **Kimi**, **Codex** and **Antigravity**) with a 12-segment meter and the percentage used. The other sections show both main windows in the status bar when space allows. Click the limits to see every window, reset times and available plan names. Additional windows can include Claude's Opus and Sonnet weeks, Kimi's monthly total and model-specific Codex limits.
 
 The popover's Visible Agents menu and Settings → Limits share the same selection. Newly supported agents appear by default. If no agent is selected, the "Limits" button still opens the popover. Agents disabled in Settings → General → AI Agents are excluded from polling and display.
+
+Each provider follows its built-in agent’s network setting. An unconfigured provider shows **Paused** and skips polling, manual refreshes and credential reads. A Direct provider may use the normal connection. With Seatbelt, the IP check, Claude usage and plan requests, Kimi requests and Codex app-server process can only connect to the selected proxy port. This includes manual refreshes and retries after a credential change. Adel sends HTTP authorization headers to the sandboxed system curl over stdin, requires HTTPS and refuses redirects. Changing the network configuration cancels existing polls and clears previous readings.
+
+Antigravity limits use the built-in `agy` path and [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) with a verified Seatbelt profile. Direct and unconfigured routes pause these checks. Adel reads Gemini and third-party five-hour and weekly percentage buckets, ignoring unavailable and disabled buckets. The separate Gemini CLI has no background meter. Run `/stats model` in that session.
 
 **Data sources** (Claude modeled on [aiusagebar](https://github.com/alxrepin/aiusagebar)):
 - Tokens come from **existing CLI logins, read-only**. Claude: Keychain item `Claude Code-credentials` (field `claudeAiOauth.accessToken`); fallback: `~/.claude/.credentials.json` (or `$CLAUDE_CONFIG_DIR`). Kimi: `$KIMI_CODE_HOME/credentials/<oauth-key>.json` (by default `~/.kimi-code/credentials/kimi-code.json`); the key and the regional `baseUrl` are read from `[providers."managed:kimi-code"]` in `config.toml`. The app **never refreshes or writes** these tokens, so as not to break the CLI; on 401/403 it re-reads them (the CLI refreshes them itself).
@@ -274,6 +264,20 @@ Adel launches the selected agent CLI (`claude`, `kimi`, or `codex`) in a dedicat
 
 The first message includes the task ID and title, project, worktree and branch, task folder path, and the body of `task.md`.
 
+#### Network access
+
+The workspace opens without a mandatory setup dialog. **Settings → Network** lists built-in and custom agents and a separate **Terminals** entry. Each can use **Seatbelt** by selecting a saved SSH server from a dropdown (or creating one when none exist), **Direct** after confirmation, or **Inherit**. The most specific choice wins, starting with the agent ID across projects, then its base agent and finally **Default**. Terminals and the tmux installer inherit from **Default** unless **Terminals** has a separate choice. Commands started inside a terminal retain the terminal’s policy.
+
+Saved Seatbelt servers store display name, host/IP, SSH port, username, authentication mode (**SSH Key** auto-discovered from public + private key pairs in `~/.ssh` or browsed manually, or **Password** kept only in memory for the current session and never saved to Keychain or disk), local proxy port, remote TinyProxy port and verified exit IPv4. The server manager supports **Test Connection** and one-click **Set Up TinyProxy**: Adel connects over SSH, detects the Linux distribution (Debian/Ubuntu, Fedora/RHEL/CentOS/Rocky/AlmaLinux, Arch/Manjaro, Alpine, openSUSE), preserves TinyProxy if it is already installed and running, or installs and configures TinyProxy on `127.0.0.1` with `DisableViaHeader Yes` and `ConnectPort` restricted to `443` and `80`. Adel manages the local SSH port-forward tunnel (`127.0.0.1:<localPort> → 127.0.0.1:<remotePort>`), skips launching its own tunnel when `127.0.0.1:<localPort>` already has an active local tunnel, and automatically detects the expected exit IPv4 through `https://api.ipify.org/`.
+
+**Default** starts in **Per agent** mode, also used for missing or unreadable settings. Unconfigured sessions wait for a choice. A manual launch opens the corresponding settings entry. Missing tmux processes resume when their agent has a configuration. **Default** can also supply a shared Seatbelt profile or allow direct access. An individual Seatbelt profile still applies with a Direct default.
+
+Adel checks the exit IP through `https://api.ipify.org/` under Seatbelt. A failed check blocks launch. Adel passes the actual command and arguments to `/usr/bin/sandbox-exec` inside tmux. The generated policy permits the selected local TCP port and Adel’s hook socket. An optional session setting permits other local TCP services. CLI version checks run without network access. Existing tmux processes retain their launch policy. The workspace warns about older profiles, and Adel refuses to send new tasks to those sessions.
+
+The built-in Antigravity (`agy --no-server`) and Gemini CLI (`gemini`) sessions use interactive prompts without Adel hooks. If the tmux process has stopped, Adel starts a fresh CLI because it has no verified conversation ID. Antigravity can bind and listen locally. Its outgoing TCP remains restricted to the proxy unless the operator enables additional local services for sessions. An optional Antigravity home applies to both protected sessions and quota checks. Existing standalone TOML agents with IDs `agy` and `gemini` retain their commands in their own scope and use the network choice for that ID.
+
+The operator supplies a trusted proxy that keeps a fixed exit for all destinations and fails closed. The check measures the proxy route at the time of the request. The network profile preserves CLI filesystem access. It does not cover other applications, web browsers, software update checks or documentation downloads.
+
 ### 5.2. Session status
 The `artel-hook` handler appends events to the log and notifies the app over a Unix socket.
 
@@ -307,6 +311,7 @@ Codex CLI runs with `--no-daemon` so each pane passes its own environment to hoo
 ---
 
 ## 6. App settings
+- Network access, default Seatbelt profile and per-agent overrides.
 - Path to `claude`, `kimi`, `codex` and `tmux` (auto-detection, version check).
 - Whether to keep `.artel/` in git by default for new projects.
 - Limits: refresh interval, notification threshold.

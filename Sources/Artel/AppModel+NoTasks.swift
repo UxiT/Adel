@@ -75,7 +75,11 @@ extension AppModel {
                 guard let self else { return }
                 if let compacted = res.compactedSize { self.logOffsets[sessionID] = compacted }
                 if let tSize = res.transcriptSize { self.lastArchivedTranscriptSizes[sessionID] = tSize }
-                if let err = res.error { self.errorMessage = err }
+                if let err = res.error {
+                    self.errorMessage = err
+                } else {
+                    self.taskLogsVersion += 1
+                }
             }
             if synchronous {
                 applyTaskResult(archiveQueue.sync(execute: work))
@@ -202,24 +206,44 @@ extension AppModel {
 
     func convertNoTask(_ archive: ArtelTask) {
         guard let project = project(archive.projectID) else { return }
-        do {
-            let task = try NoTaskStore.promote(archive, project: project,
-                                               existing: tasks.filter { $0.projectID == project.id })
-            noTasks.removeAll { $0.id == archive.id }
-            tasks.append(task)
-            taskBaselines[task.id] = task
-            taskFingerprints[project.id] = TaskStore.fingerprint(project)
-            noTaskFingerprints[project.id] = NoTaskStore.fingerprint(project, preserving: liveNoTaskSessionIDs)
-            for sessionID in task.sessions {
-                guard var record = record(sessionID), record.taskID == nil else { continue }
-                record.taskID = task.taskID
-                replace(record)
+        for sessionID in archive.sessions {
+            pendingArchiveTasks.removeValue(forKey: sessionID)?.cancel()
+        }
+        let existing = tasks.filter { $0.projectID == project.id }
+        let liveIDs = liveNoTaskSessionIDs
+        let archiveQueue = self.archiveQueue
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let result: Result<(ArtelTask, [String: Date], [String: Date]), Error> = archiveQueue.sync {
+                Result {
+                    let task = try NoTaskStore.promote(archive, project: project, existing: existing)
+                    let tfp = TaskStore.fingerprint(project)
+                    let nfp = NoTaskStore.fingerprint(project, preserving: liveIDs)
+                    return (task, tfp, nfp)
+                }
             }
-            historyVersion += 1
-            refreshArtelDirty()
-            openTask(task.id)
-        } catch {
-            errorMessage = "Couldn't create a task from the archive: \(error.localizedDescription)"
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch result {
+                case .success(let (task, tfp, nfp)):
+                    self.noTasks.removeAll { $0.id == archive.id }
+                    self.tasks.append(task)
+                    self.syncTaskRuntime(task)
+                    self.taskBaselines[task.id] = task
+                    self.taskFingerprints[project.id] = tfp
+                    self.noTaskFingerprints[project.id] = nfp
+                    for sessionID in task.sessions {
+                        guard var record = self.record(sessionID), record.taskID == nil else { continue }
+                        record.taskID = task.taskID
+                        self.replace(record)
+                    }
+                    self.historyVersion += 1
+                    self.taskLogsVersion += 1
+                    self.refreshArtelDirty()
+                    self.openTask(task.id)
+                case .failure(let error):
+                    self.errorMessage = "Couldn't create a task from the archive: \(error.localizedDescription)"
+                }
+            }
         }
     }
 

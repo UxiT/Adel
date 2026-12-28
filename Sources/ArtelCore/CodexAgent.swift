@@ -17,24 +17,7 @@ public struct CodexAgent: CodingAgent {
     public init() {}
 
     public static func nvmExecutable(in root: URL) -> String? {
-        let fm = FileManager.default
-        let versions = root.appendingPathComponent("versions/node")
-        let preferred = (try? String(contentsOf: root.appendingPathComponent("alias/default"), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines).drop(while: { $0 == "v" })
-        let names = (try? fm.contentsOfDirectory(atPath: versions.path)) ?? []
-        let sorted = names.filter { $0.hasPrefix("v") }.sorted { $0.compare($1, options: .numeric) == .orderedDescending }
-        let defaults = sorted.filter { name in
-            guard let preferred, !preferred.isEmpty else { return false }
-            return name == "v\(preferred)" || name.hasPrefix("v\(preferred).")
-        }
-        for name in defaults + sorted {
-            let bin = versions.appendingPathComponent("\(name)/bin")
-            let codex = bin.appendingPathComponent("codex").path
-            if fm.isExecutableFile(atPath: codex), fm.isExecutableFile(atPath: bin.appendingPathComponent("node").path) {
-                return codex
-            }
-        }
-        return nil
+        ShellEnvironment.nvmExecutable("codex", in: root)
     }
 
     public func command(for spec: LaunchSpec) -> [String] {

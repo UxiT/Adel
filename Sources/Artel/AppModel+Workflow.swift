@@ -75,7 +75,6 @@ extension AppModel {
 
         guard removeWorktree, let git, let wt = t.worktree else { return }
         let taskID = t.id
-        let fallbackTask = t
         let repoPath = project.path
         let branchToDelete = deleteBranch ? t.branch : nil
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -97,7 +96,12 @@ extension AppModel {
             let failure = gitError
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                var current = self.task(taskID) ?? fallbackTask
+                guard var current = self.task(taskID) else {
+                    if let failure {
+                        self.errorMessage = "Git couldn't remove the worktree or branch: \(failure.localizedDescription)"
+                    }
+                    return
+                }
                 var changed = false
                 if didRemoveWorktree {
                     self.record(current, TaskHistoryEntry(actor: .artel, kind: .note, text: "Worktree removed"))
@@ -110,6 +114,7 @@ extension AppModel {
                     changed = true
                 }
                 if changed {
+                    self.syncTaskRuntime(current)
                     self.updateTask(current, debounce: false)
                 }
                 if let failure {

@@ -14,7 +14,7 @@ struct DecisionInboxButton: View {
                             .foregroundStyle(ArtelTheme.amber)
                         Text("⌘J").font(.caption).foregroundStyle(ArtelTheme.muted)
                             .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(ArtelTheme.hover, in: RoundedRectangle(cornerRadius: 4))
+                            .background(ArtelTheme.hover)
                     }
                 }
                 .buttonStyle(.plain)
@@ -84,8 +84,6 @@ struct ApprovalCard: View {
     private func card(_ status: SessionStatus) -> some View {
         let project = model.project(record.projectID)
         let color = status.attentionColor
-        let topRadius: CGFloat = inPane ? 0 : 8
-        let bottomRadius: CGFloat = inset ? 9 : topRadius
 
         return VStack(alignment: .leading, spacing: inPane ? 6 : 8) {
             if !inPane {
@@ -101,10 +99,9 @@ struct ApprovalCard: View {
                         .foregroundStyle(.secondary)
                     Spacer(minLength: 4)
                     Button("Focus") { model.focus(record.id) }
+                        .buttonStyle(WindowButtonStyle())
+                        .controlSize(.small)
                         .fixedSize()
-                        .font(.system(size: 10.5, weight: .medium))
-                        .buttonStyle(.plain)
-                        .foregroundStyle(ArtelTheme.accent)
                 }
             }
 
@@ -126,13 +123,10 @@ struct ApprovalCard: View {
         .overlay(alignment: .top) {
             if inPane { Rectangle().fill(color.opacity(0.45)).frame(height: 1) }
         }
-        .clipShape(UnevenRoundedRectangle(topLeadingRadius: topRadius,
-                                          bottomLeadingRadius: bottomRadius,
-                                          bottomTrailingRadius: bottomRadius,
-                                          topTrailingRadius: topRadius))
+        .clipped()
         .overlay {
             if !inPane {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                Rectangle()
                     .strokeBorder(color.opacity(0.38), lineWidth: 1)
             }
         }
@@ -156,14 +150,7 @@ struct ApprovalCard: View {
                         .lineLimit(2)
                     if status.pendingRisk != .medium { RiskBadge.forStatus(status) }
                     Spacer(minLength: 4)
-                    Button { model.dismissAttention(record.id) } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Dismiss without sending a key to the terminal")
+                    dismissButton
                 }
                 Text(command)
                     .font(.system(size: 12, design: .monospaced))
@@ -172,15 +159,12 @@ struct ApprovalCard: View {
                     .textSelection(.enabled)
                 HStack(spacing: 8) {
                     Button("Allow") { model.approvePermission(record.id) }
-                        .fontWeight(.semibold)
-                        .foregroundStyle(ArtelTheme.workspace)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary))
+                        .buttonStyle(WindowButtonStyle(prominent: true))
                         .help("Allow (Return)")
                     Button("Deny") { model.denyPermission(record.id) }
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.hairlineStrong))
                         .help("Deny (Esc)")
                 }
-                .buttonStyle(OutlineButtonStyle())
+                .buttonStyle(WindowButtonStyle())
                 .font(.system(size: 12))
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -211,58 +195,39 @@ struct ApprovalCard: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.surfaceSubtle))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.hairline, lineWidth: 1))
+            .background(ArtelTheme.surfaceSubtle)
+            .hairlineBorder(ArtelTheme.hairline)
 
-            HStack(spacing: 6) {
+            HStack(spacing: WindowMetrics.toolSpacing) {
                 Button { model.approvePermission(record.id) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                        Text("Allow ⏎")
-                    }
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(ArtelTheme.emerald)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.emerald.opacity(0.14)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.emerald.opacity(0.38), lineWidth: 1))
+                    Label("Allow ⏎", systemImage: "checkmark")
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-
+                .buttonStyle(WindowButtonStyle(prominent: true))
+                .help("Allow (Return)")
                 Button { model.denyPermission(record.id) } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold))
-                        Text("Deny ⎋")
-                    }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(ArtelTheme.muted)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.surfaceSubtle))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.hairlineStrong, lineWidth: 1))
+                    Label("Deny ⎋", systemImage: "xmark")
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-
+                .help("Deny (Esc)")
                 if !inPane {
                     Button("Open Terminal") { model.focus(record.id) }
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 6)
                 }
                 Spacer(minLength: 0)
-                Button { model.dismissAttention(record.id) } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 20, height: 20)
-                }
-                .buttonStyle(.plain)
-                .help("Dismiss without sending a key to the terminal")
+                dismissButton
             }
+            .font(WindowMetrics.metadata)
+            .controlSize(.small)
+            .buttonStyle(WindowButtonStyle())
         }
+    }
+
+    private var dismissButton: some View {
+        Button { model.dismissAttention(record.id) } label: {
+            Label("Dismiss", systemImage: "xmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ArtelTheme.muted)
+        }
+        .buttonStyle(IconButtonStyle(size: WindowMetrics.compactHeight))
+        .help("Dismiss without sending a key to the terminal")
     }
 
     private func inputBody(status: SessionStatus) -> some View {
@@ -277,35 +242,22 @@ struct ApprovalCard: View {
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button { model.dismissAttention(record.id) } label: {
-                    Image(systemName: "checkmark.circle")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+                    Label("Mark as seen", systemImage: "checkmark.circle")
+                        .foregroundStyle(ArtelTheme.muted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(IconButtonStyle(size: WindowMetrics.compactHeight))
                 .help("Mark as seen (dismiss attention indicator)")
             }
 
             HStack(spacing: 6) {
                 TextField("Quick reply…", text: $replyText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.surfaceSubtle))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(replying ? ArtelTheme.accent : ArtelTheme.hairlineStrong, lineWidth: 1))
+                    .textFieldStyle(WindowFieldStyle(focused: replying, compact: true))
+                    .font(.callout)
                     .focused($replying)
                     .onSubmit(submitReply)
-
-                Button(action: submitReply) {
-                    Text("Send")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .secondary : ArtelTheme.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.accent.opacity(0.14)))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.accent.opacity(0.35), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
+                Button("Send", action: submitReply)
+                    .buttonStyle(WindowButtonStyle(prominent: true))
+                    .controlSize(.small)
                 .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -321,13 +273,8 @@ struct ApprovalCard: View {
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Relaunch") { model.relaunch(record) }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(ArtelTheme.crimson)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.crimson.opacity(0.12)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.crimson.opacity(0.35), lineWidth: 1))
-                .buttonStyle(.plain)
+                .buttonStyle(WindowButtonStyle())
+                .controlSize(.small)
         }
     }
 

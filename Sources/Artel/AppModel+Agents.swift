@@ -30,21 +30,19 @@ extension AppModel {
         return globals.filter { !localIDs.contains($0.id) } + locals
     }
 
-    func allAgents(for projectID: UUID? = nil) -> [any CodingAgent] {
-        CodingAgents.all + customAgents(for: projectID)
-    }
-
     func enabledAgents(for projectID: UUID?) -> [any CodingAgent] {
-        let builtIns = state.settings.enabledAgentIDs.map { CodingAgents.agent(forID: $0) }
-        let customs = customAgents(for: projectID).filter { $0.config.enabled }
-        return builtIns + customs
+        let customs = customAgents(for: projectID)
+        let ids = Set(customs.map(\.id))
+        return enabledAgents.filter { !ids.contains($0.agentID) }
+            + customs.filter { $0.config.enabled && customAgentPath(for: $0) != nil }
     }
 
     func findAgent(id: String?, projectID: UUID? = nil) -> (any CodingAgent)? {
         guard let wanted = id, !wanted.isEmpty else { return CodingAgents.all.first }
-        if let builtIn = CodingAgents.all.first(where: { $0.agentID == wanted }) { return builtIn }
-        if let scoped = customAgents(for: projectID).first(where: { $0.agentID == wanted }) { return scoped }
-        return customAgents.first { $0.agentID == wanted }
+        if !CodingAgents.legacyStandaloneIDs.contains(wanted), let builtIn = CodingAgents.all.first(where: { $0.agentID == wanted }) {
+            return builtIn
+        }
+        return CodingAgents.find(id: wanted, custom: customAgents(for: projectID)) ?? customAgents.first { $0.agentID == wanted }
     }
 
     func isKnownAgent(_ id: String?, projectID: UUID? = nil) -> Bool {
@@ -70,7 +68,7 @@ extension AppModel {
     func builtInAgent(forSelection key: String?) -> (any CodingAgent)? {
         guard let key, key.hasPrefix("builtin:") else { return nil }
         let id = String(key.dropFirst("builtin:".count))
-        return CodingAgents.all.first { $0.agentID == id }
+        return installedBuiltIns.first { $0.agentID == id }
     }
 
     func defaultModel(for agentID: String?, projectID: UUID? = nil) -> String? {
@@ -82,7 +80,7 @@ extension AppModel {
         if let exe = agent.config.executable?.trimmingCharacters(in: .whitespacesAndNewlines), !exe.isEmpty {
             return customAgentPaths[agent.fileURL.path]
         }
-        return agentPath(for: agent.baseAgentID)
+        return builtInPath(for: agent.baseAgentID)
     }
 
     func reloadCustomAgents() {
@@ -156,6 +154,11 @@ extension AppModel {
         if customAgentPaths != paths {
             customAgentPaths = paths
         }
+        refreshCustomAgentVersions()
+    }
+
+    func refreshCustomAgentVersions() {
+        let paths = customAgentPaths
         customAgentVersionTask?.cancel()
         guard !paths.isEmpty else {
             customAgentVersionTask = nil
@@ -163,7 +166,9 @@ extension AppModel {
             return
         }
         let env = loginEnvironment
-        let toProbe = paths
+        let network = state.settings.network
+        let untrusted = Set(customAgents.filter(needsTrustConfirmation).map { $0.fileURL.path })
+        let toProbe = paths.filter { !untrusted.contains($0.key) }
         let cacheSnapshot = customAgentVersionCache
         customAgentVersionTask = Task.detached(priority: .utility) { [weak self] in
             let fm = FileManager.default
@@ -182,7 +187,7 @@ extension AppModel {
                     continue
                 }
                 var probed: String?
-                if let r = try? Shell.run(exe, ["--version"], environment: env, timeout: 5), r.ok {
+                if let r = try? network.version(exe, environment: env, timeout: 5), r.ok {
                     let v = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !v.isEmpty { probed = v }
                 }
@@ -323,7 +328,7 @@ extension AppModel {
             try CustomAgentStore.delete(at: agent.fileURL)
             reloadCustomAgents()
             if selectedAgentID == Self.customSelectionKey(agent.fileURL) {
-                selectedAgentID = CodingAgents.all.first.map { Self.builtInSelectionKey($0.agentID) }
+                selectedAgentID = installedBuiltIns.first.map { Self.builtInSelectionKey($0.agentID) }
             }
         } catch {
             errorMessage = "Couldn't delete agent: \(error.localizedDescription)"
@@ -335,7 +340,7 @@ extension AppModel {
             try CustomAgentStore.delete(at: url)
             reloadCustomAgents()
             if selectedAgentID == Self.errorSelectionKey(url) {
-                selectedAgentID = CodingAgents.all.first.map { Self.builtInSelectionKey($0.agentID) }
+                selectedAgentID = installedBuiltIns.first.map { Self.builtInSelectionKey($0.agentID) }
             }
         } catch {
             errorMessage = "Couldn't delete file: \(error.localizedDescription)"
@@ -379,6 +384,9 @@ extension AppModel {
 
     func testCustomAgent(_ agent: CustomAgent) async -> CustomAgentTestResult {
         let sample = sampleCommand(for: agent)
+        guard !needsTrustConfirmation(agent) else {
+            return CustomAgentTestResult(sampleCommand: sample, error: "Approve this project agent at launch before testing it.")
+        }
         guard let exe = customAgentPath(for: agent) else {
             return CustomAgentTestResult(
                 executablePath: nil,
@@ -388,9 +396,10 @@ extension AppModel {
             )
         }
         let env = loginEnvironment
+        let network = state.settings.network
         let (probe, mtime) = await Task.detached(priority: .userInitiated) { () -> (ProcessResult?, Date?) in
             let m = (try? FileManager.default.attributesOfItem(atPath: exe))?[.modificationDate] as? Date
-            let r = try? Shell.run(exe, ["--version"], environment: env, timeout: 5)
+            let r = try? network.version(exe, environment: env, timeout: 5)
             return (r, m)
         }.value
         if let probe, probe.ok {

@@ -40,4 +40,14 @@ import Testing
         #expect(loaded[2].to == .done)
         #expect(TaskHistory.timeline(for: t).map(\.kind) == [.created, .artifact, .status])
     }
+
+    @Test func loadsFractionalSecondTimestamps() throws {
+        let t = try tempTask()
+        defer { try? FileManager.default.removeItem(at: t.directory) }
+        let line = #"{"actor":"operator","date":"2026-12-27T18:00:00.250Z","kind":"launch","text":"Started"}"# + "\n"
+        try line.write(to: TaskHistory.file(in: t.directory), atomically: true, encoding: .utf8)
+        let loaded = TaskHistory.load(from: t.directory)
+        #expect(loaded.count == 1)
+        #expect(abs(loaded[0].date.timeIntervalSince1970 - 1_798_394_400.25) < 0.01)
+    }
 }

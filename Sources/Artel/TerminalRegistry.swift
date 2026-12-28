@@ -1014,7 +1014,7 @@ final class InstallTerminalView: AppTerminalView, TerminalSurfaceClipboardConfir
 }
 
 struct CommandTerminal: NSViewRepresentable {
-    let command: String
+    let command: [String]
     let environment: [String: String]
     let onExit: (Int32?) -> Void
 
@@ -1061,13 +1061,11 @@ struct CommandTerminal: NSViewRepresentable {
         var env = environment
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
-        let shell = environment["SHELL"] ?? "/bin/zsh"
-
         let onExit = context.coordinator.onExit
         let box = PtySessionBox()
         let process = PtyProcess(
-            executable: shell,
-            args: ["-l", "-c", command],
+            executable: command[0],
+            args: Array(command.dropFirst()),
             environment: env,
             currentDirectory: nil,
             onData: { data in box.receive(data) },

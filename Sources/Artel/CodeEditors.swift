@@ -197,7 +197,7 @@ extension AppModel {
 
 struct EditorChoiceSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: EditorRequest
     @State private var apps: [EditorApp]
     @State private var selection: EditorApp?
@@ -270,15 +270,12 @@ struct EditorSettingRow: View {
     @State private var apps: [EditorApp] = CodeEditors.cachedInstalled ?? []
 
     var body: some View {
-        Picker("Code Editor", selection: $editorPath) {
-            Text("Ask on First Open").tag(String?.none)
-            ForEach(apps) { app in
-                Text(app.name + (app.isJetBrains ? " · JetBrains" : "")).tag(Optional(app.url.path))
-            }
-            if let editorPath, !apps.contains(where: { $0.url.path == editorPath }) {
-                Text(URL(fileURLWithPath: editorPath).deletingPathExtension().lastPathComponent).tag(Optional(editorPath))
-            }
+        var options = [WindowPicker<String?>.Option(value: nil, title: "Ask on First Open")]
+        options += apps.map { .init(value: $0.url.path, title: $0.name + ($0.isJetBrains ? " · JetBrains" : "")) }
+        if let editorPath, !apps.contains(where: { $0.url.path == editorPath }) {
+            options.append(.init(value: editorPath, title: URL(fileURLWithPath: editorPath).deletingPathExtension().lastPathComponent))
         }
+        return WindowPicker(title: "Code Editor", selection: $editorPath, options: options, showsLabel: true)
         .task {
             apps = await CodeEditors.installedAsync()
         }

@@ -69,6 +69,11 @@ public struct HookEvent: Codable, Equatable, Sendable {
         )
     }
 
+    public var terminalPrompt: String? {
+        guard name == "UserPromptSubmit", isSubagent != true else { return nil }
+        return prompt
+    }
+
     static func asksUser(_ tool: String?) -> Bool {
         tool == "AskUserQuestion" || tool == "request_user_input"
     }

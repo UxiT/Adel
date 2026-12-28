@@ -28,6 +28,7 @@ public enum AppPaths {
     public static var agentsDir: URL { root.appendingPathComponent("agents", isDirectory: true) }
     public static var hookBinary: URL { binDir.appendingPathComponent("artel-hook") }
     public static var bundledTmux: URL { binDir.appendingPathComponent("tmux") }
+    public static var tunnelsFile: URL { root.appendingPathComponent("tunnels.json") }
     public static var obsolete: [URL] { [binDir.appendingPathComponent("aide-mcp"), root.appendingPathComponent("mcp", isDirectory: true)] }
 
     public static func eventsFile(sessionID: String) -> URL {
@@ -44,6 +45,9 @@ public enum AppPaths {
 
 public enum ArtelEnv {
     public static let sessionID = "ARTEL_SESSION_ID"
+    public static let terminalID = "ARTEL_TERMINAL_ID"
     public static let socket = "ARTEL_SOCKET"
     public static let eventsDir = "ARTEL_EVENTS_DIR"
+    public static let askpassSocket = "ARTEL_ASKPASS_SOCKET"
+    public static let askpassToken = "ARTEL_ASKPASS_TOKEN"
 }

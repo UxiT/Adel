@@ -4,7 +4,7 @@ import SwiftUI
 
 struct TaskFilter: Equatable {
     var projects: Set<UUID> = []
-    var statuses: Set<TaskStatus> = Set(TaskStatus.allCases.filter { !$0.isClosed })
+    var statuses: Set<TaskStatus> = Set(TaskStatus.allCases)
     var search = ""
 
     var isDefault: Bool { self == TaskFilter(search: search) }
@@ -153,13 +153,60 @@ extension AppModel {
     func applyLoadedTasks(_ loaded: [ArtelTask], fingerprint: [String: Date], of project: Project) {
         taskFingerprints[project.id] = fingerprint
         let pending = Set(pendingTaskSaves.keys)
-        var merged = loaded.filter { !pending.contains($0.id) }
+        var hydrated: [ArtelTask] = []
+        hydrated.reserveCapacity(loaded.count)
+        for var t in loaded {
+            if let stored = state.taskRuntime[t.id] {
+                t.applyRuntime(stored)
+            } else if !t.runtimeState.isEmpty {
+                state.taskRuntime[t.id] = t.runtimeState
+            }
+            hydrated.append(t)
+        }
+        var merged = hydrated.filter { !pending.contains($0.id) }
         merged += tasks.filter { $0.projectID == project.id && pending.contains($0.id) }
-        for t in loaded { taskBaselines[t.id] = t }
+        for t in hydrated where !pending.contains(t.id) { taskBaselines[t.id] = t }
         let existing = tasks.filter { $0.projectID == project.id }
         guard existing != merged else { return }
         tasks.removeAll { $0.projectID == project.id }
         tasks.append(contentsOf: merged)
+    }
+
+    func syncTaskRuntime(_ task: ArtelTask) {
+        let runtime = task.runtimeState
+        if runtime.isEmpty {
+            if state.taskRuntime[task.id] != nil { state.taskRuntime.removeValue(forKey: task.id) }
+        } else if state.taskRuntime[task.id] != runtime {
+            state.taskRuntime[task.id] = runtime
+        }
+    }
+
+    func projectFilePaths(for projectID: UUID) -> [String] {
+        projectFilesCache[projectID] ?? []
+    }
+
+    func ensureProjectFilesLoaded(for projectID: UUID, force: Bool = false) {
+        if !force, let loadedAt = projectFilesLoadedAt[projectID],
+           projectFilesCache[projectID] != nil,
+           Date().timeIntervalSince(loadedAt) < 15 {
+            return
+        }
+        guard let project = project(projectID) else { return }
+        guard projectFilesLoading.insert(projectID).inserted else { return }
+        let root = project.url
+        let gitPath = git?.executable
+        Task.detached(priority: .utility) { [weak self] in
+            let files = ProjectFiles.list(root: root, git: gitPath)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.projectFilesLoading.remove(projectID)
+                guard self.project(projectID) != nil else { return }
+                self.projectFilesLoadedAt[projectID] = Date()
+                if self.projectFilesCache[projectID] != files {
+                    self.projectFilesCache[projectID] = files
+                }
+            }
+        }
     }
 
     func pollTasks(checkGit: Bool) {
@@ -306,7 +353,8 @@ extension AppModel {
 
     func requestNewTask(projectID: UUID? = nil, title: String = "") {
         guard newTaskDraft == nil else { return }
-        guard let project = (projectID ?? focusedOrSelectedProjectID).flatMap(project) ?? state.projects.first
+        let filteredProjectID = (section == .tasks && taskFilter.projects.count == 1) ? taskFilter.projects.first : nil
+        guard let project = (projectID ?? filteredProjectID ?? focusedOrSelectedProjectID).flatMap(project) ?? state.projects.first
         else { return }
         newTaskInTaskWindow = keyWindowIsTask && isTaskWindowOpen
         newTaskDraft = TaskDraft(project: project, title: title,
@@ -316,7 +364,10 @@ extension AppModel {
 
     var isTaskWindowOpen: Bool { openedTaskID != nil || openedNoTaskID != nil }
 
-    var hasFlowDialog: Bool { taskLaunch != nil || doneRequest != nil || editorRequest != nil || errorMessage != nil }
+    var hasFlowDialog: Bool {
+        taskLaunch != nil || doneRequest != nil || editorRequest != nil || errorMessage != nil
+            || taskToDelete != nil || confirmClearDone || pendingAgentTrust != nil
+    }
 
     func syncFlowHost() {
         guard !hasFlowDialog else { return }
@@ -344,19 +395,27 @@ extension AppModel {
 
     func closeCommand() {
         if keyWindowIsMain {
-            requestStopSession()
+            if section == .workspace { requestStopSession() }
         } else if let w = NSApp.keyWindow, w.sheetParent == nil {
             w.performClose(nil)
         }
     }
 
-    var closeCommandTitle: String { keyWindowIsMain ? "Close Session…" : "Close Window" }
+    var closeCommandTitle: String { keyWindowIsMain && section == .workspace ? "Close Session…" : "Close Window" }
     var closeCommandDisabled: Bool {
-        keyWindowIsMain && focusedSessionID == nil && state.expandedSessionID == nil
+        keyWindowIsMain && (section != .workspace || (focusedSessionID == nil && state.expandedSessionID == nil))
+    }
+
+    func cleanupStagedDraft(_ stagedDir: URL?) {
+        guard let stagedDir else { return }
+        let parent = stagedDir.deletingLastPathComponent()
+        let target = parent.lastPathComponent.hasPrefix("adel-draft-") || parent.lastPathComponent.hasPrefix("adel-dup-")
+            ? parent : stagedDir
+        try? FileManager.default.removeItem(at: target)
     }
 
     @discardableResult
-    func createTask(_ draft: TaskDraft) -> ArtelTask? {
+    func createTask(_ draft: TaskDraft, openWindow: Bool = true) -> ArtelTask? {
         guard let project = project(draft.projectID) else {
             errorMessage = "The task's project wasn't found"
             return nil
@@ -365,12 +424,14 @@ extension AppModel {
         do {
             let existing = tasks.filter { $0.projectID == project.id }
             let task = try TaskStore.create(draft, project: project, existing: existing)
+            cleanupStagedDraft(draft.stagedAttachmentsDir)
             tasks.append(task)
             record(task, TaskHistoryEntry(actor: .operator, kind: .created, text: "Task created"))
             taskFingerprints[project.id] = TaskStore.fingerprint(project)
             taskBaselines[task.id] = task
             newTaskDraft = nil
-            openTask(task.id)
+            selectedTaskID = task.id
+            if openWindow { openTask(task.id) }
             refreshArtelDirty()
             return task
         } catch {
@@ -379,14 +440,231 @@ extension AppModel {
         }
     }
 
-    func updateTask(_ task: ArtelTask, debounce: Bool = true) {
+    @discardableResult
+    func createAndLaunch(_ draft: TaskDraft, model: String?, permissionMode: String?, useWorktree: Bool,
+                         placement: PanePlacement = PanePlacement()) -> ArtelTask? {
+        guard let project = project(draft.projectID) else {
+            errorMessage = "The task's project wasn't found"
+            return nil
+        }
+        guard draft.canCreate else { return nil }
+        let resolvedAgent = agent(forID: draft.agent, projectID: project.id)
+        guard checkNetwork(for: resolvedAgent) else { return nil }
+        guard tmux != nil, isKnownAgent(draft.agent, projectID: project.id),
+              agentPath(for: draft.agent, projectID: project.id) != nil else {
+            errorMessage = isKnownAgent(draft.agent, projectID: project.id)
+                ? "Install tmux and \(resolvedAgent.displayName) first."
+                : "Agent “\(draft.agent)” was not found. Choose another agent."
+            return nil
+        }
+        if useWorktree && git == nil {
+            errorMessage = "A worktree requires git."
+            return nil
+        }
+        guard ensureAgentTrusted(agentID: draft.agent, projectID: project.id, proceed: { [weak self] in
+            self?.createAndLaunch(draft, model: model, permissionMode: permissionMode,
+                                  useWorktree: useWorktree, placement: placement)
+        }) else {
+            return nil
+        }
+        var updatedDraft = draft
+        updatedDraft.model = model
+        guard let task = createTask(updatedDraft, openWindow: false) else { return nil }
+        let request = TaskLaunchRequest(taskID: task.id, sessionID: nil)
+        launch(request, agentID: draft.agent, model: model, hasExplicitModel: true,
+               permissionMode: permissionMode, saveModel: false, clearContext: true,
+               useWorktree: useWorktree, placement: placement)
+        return task
+    }
+
+    func requestDeleteTask(_ task: ArtelTask, fromTaskWindow: Bool? = nil) {
+        if let fromTaskWindow { flowHostIsTask = fromTaskWindow && isTaskWindowOpen }
+        taskToDelete = task
+    }
+
+    func deleteTask(_ task: ArtelTask, removeWorktree: Bool = true) {
+        guard let project = project(task.projectID) else { return }
+        let current = self.task(task.id) ?? task
+        let taskID = current.id
+        let taskSessions = sessions(for: current)
+        for s in taskSessions {
+            pendingArchiveTasks.removeValue(forKey: s.id)?.cancel()
+        }
+        let archiveQueue = self.archiveQueue
+        let git = self.git
+        let repoPath = project.path
+        let wt = removeWorktree ? current.worktree : nil
+        let branchToDelete = removeWorktree ? current.branch : nil
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            archiveQueue.sync {}
+            let trashResult = Result<Void, Error> {
+                try TaskStore.trash(current)
+            }
+            let nextFP = TaskStore.fingerprint(project)
+            var worktreeError: Error?
+            if case .success = trashResult, let git, let wt {
+                do {
+                    try git.removeWorktree(repo: repoPath, path: wt)
+                    if let branch = branchToDelete {
+                        _ = try? git.deleteBranch(repo: repoPath, branch: branch, force: false)
+                    }
+                } catch {
+                    worktreeError = error
+                }
+            }
+            let wtFailure = worktreeError
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch trashResult {
+                case .failure(let error):
+                    self.errorMessage = "Couldn't delete \(current.taskID): \(error.localizedDescription)"
+                    return
+                case .success:
+                    self.pendingTaskSaves.removeValue(forKey: taskID)?.cancel()
+                    self.discardDraft(.task(taskID))
+                    var stoppedAny = false
+                    for s in self.sessions(for: current) {
+                        self.stopSession(s.id, saveImmediately: false, archive: false)
+                        stoppedAny = true
+                    }
+                    if stoppedAny { self.saveImmediatelyAsync() }
+                    self.tasks.removeAll { $0.id == taskID }
+                    self.taskBaselines.removeValue(forKey: taskID)
+                    self.state.taskRuntime.removeValue(forKey: taskID)
+                    if self.openedTaskID == taskID { self.openedTaskID = nil }
+                    if self.selectedTaskID == taskID { self.selectedTaskID = nil }
+                    if self.taskToDelete?.id == taskID { self.taskToDelete = nil }
+                    self.taskFingerprints[project.id] = nextFP
+                    self.refreshArtelDirty()
+                    if let wtFailure {
+                        self.errorMessage = "The task was deleted, but git couldn't remove its worktree: \(wtFailure.localizedDescription)"
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    func duplicateTask(_ task: ArtelTask) -> ArtelTask? {
+        guard let project = project(task.projectID) else { return nil }
+        let fm = FileManager.default
+        let staged = fm.temporaryDirectory.appendingPathComponent("adel-dup-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let files = (try? fm.contentsOfDirectory(at: task.attachmentsDir, includingPropertiesForKeys: nil,
+                                                 options: [.skipsHiddenFiles])) ?? []
+        var hasStaged = false
+        if !files.isEmpty {
+            do {
+                try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+                for file in files {
+                    try fm.copyItem(at: file, to: staged.appendingPathComponent(file.lastPathComponent))
+                }
+                hasStaged = true
+            } catch {
+                try? fm.removeItem(at: staged)
+                errorMessage = "Couldn't copy task attachments: \(error.localizedDescription)"
+                return nil
+            }
+        }
+        var draft = TaskDraft(project: project, title: task.title, body: task.body,
+                              agent: task.agent, stagedAttachmentsDir: hasStaged ? staged : nil)
+        draft.model = task.model
+        let created = createTask(draft, openWindow: true)
+        if created == nil, hasStaged { try? fm.removeItem(at: staged) }
+        return created
+    }
+
+    func clearableDoneTasks() -> [ArtelTask] {
+        var filter = taskFilter
+        filter.statuses = [.done]
+        let projectIDs = Set(state.projects.map(\.id))
+        return tasks.filter { task in
+            projectIDs.contains(task.projectID)
+                && filter.matches(task)
+                && activeSession(for: task) == nil
+                && task.worktree == nil
+        }
+    }
+
+    func requestClearDone() {
+        let candidates = clearableDoneTasks().map(\.id)
+        guard !candidates.isEmpty else { return }
+        flowHostIsTask = false
+        clearDoneCandidateIDs = candidates
+        confirmClearDone = true
+    }
+
+    func clearDoneTasks() {
+        let candidateIDs = clearDoneCandidateIDs.isEmpty ? clearableDoneTasks().map(\.id) : clearDoneCandidateIDs
+        clearDoneCandidateIDs = []
+        let targets = candidateIDs.compactMap { id -> (ArtelTask, Project)? in
+            guard let t = task(id), t.status == .done, activeSession(for: t) == nil, t.worktree == nil,
+                  let p = project(t.projectID) else { return nil }
+            return (t, p)
+        }
+        guard !targets.isEmpty else { return }
+        for (t, _) in targets {
+            for s in sessions(for: t) {
+                pendingArchiveTasks.removeValue(forKey: s.id)?.cancel()
+            }
+        }
+        let archiveQueue = self.archiveQueue
+        let uniqueProjects = Dictionary(targets.map { ($0.1.id, $0.1) }, uniquingKeysWith: { first, _ in first })
+        Task.detached(priority: .userInitiated) { [weak self] in
+            archiveQueue.sync {}
+            var deletedIDs: [String] = []
+            var firstError: String?
+            for (t, _) in targets {
+                do {
+                    try TaskStore.trash(t)
+                    deletedIDs.append(t.id)
+                } catch {
+                    if firstError == nil { firstError = "Couldn't delete \(t.taskID): \(error.localizedDescription)" }
+                }
+            }
+            var fingerprints: [UUID: [String: Date]] = [:]
+            for (pid, p) in uniqueProjects {
+                fingerprints[pid] = TaskStore.fingerprint(p)
+            }
+            let deletedSet = Set(deletedIDs)
+            let fps = fingerprints
+            let failure = firstError
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var stoppedAny = false
+                for id in deletedSet {
+                    if let current = self.task(id) {
+                        for s in self.sessions(for: current) {
+                            self.stopSession(s.id, saveImmediately: false, archive: false)
+                            stoppedAny = true
+                        }
+                    }
+                    self.pendingTaskSaves.removeValue(forKey: id)?.cancel()
+                    self.discardDraft(.task(id))
+                    self.taskBaselines.removeValue(forKey: id)
+                    self.state.taskRuntime.removeValue(forKey: id)
+                    if self.openedTaskID == id { self.openedTaskID = nil }
+                    if self.selectedTaskID == id { self.selectedTaskID = nil }
+                    if self.taskToDelete?.id == id { self.taskToDelete = nil }
+                }
+                if stoppedAny { self.saveImmediatelyAsync() }
+                self.tasks.removeAll { deletedSet.contains($0.id) }
+                for (pid, fp) in fps { self.taskFingerprints[pid] = fp }
+                self.refreshArtelDirty()
+                if let failure { self.errorMessage = failure }
+            }
+        }
+    }
+
+    func updateTask(_ task: ArtelTask, debounce: Bool = true, statusActor: TaskHistoryEntry.Actor = .operator) {
         guard let i = tasks.firstIndex(where: { $0.id == task.id }) else { return }
         var t = task
         if tasks[i].status != t.status {
-            record(t, TaskHistoryEntry(actor: .operator, kind: .status, from: tasks[i].status, to: t.status))
+            record(t, TaskHistoryEntry(actor: statusActor, kind: .status, from: tasks[i].status, to: t.status))
         }
         t.updated = Date()
         tasks[i] = t
+        syncTaskRuntime(t)
         pendingTaskSaves[t.id]?.cancel()
         let id = t.id
         pendingTaskSaves[id] = Task { [weak self] in
@@ -405,10 +683,12 @@ extension AppModel {
         pendingTaskSaves.removeValue(forKey: id)
         guard var t = task(id), let project = project(t.projectID) else { return }
         if let base = taskBaselines[id], let text = try? String(contentsOf: t.file, encoding: .utf8),
-           let disk = TaskFile.parse(text, projectID: t.projectID, directory: t.directory), disk != base {
+           let disk = TaskFile.parse(text, projectID: t.projectID, directory: t.directory),
+           !disk.portableEqual(to: base) {
             t = ArtelTask.merged(local: t, base: base, disk: disk)
             if let i = tasks.firstIndex(where: { $0.id == id }) { tasks[i] = t }
         }
+        syncTaskRuntime(t)
         do {
             try TaskStore.save(t, project: project)
             taskBaselines[id] = t
@@ -437,12 +717,9 @@ extension AppModel {
                 return
             }
         }
-        guard tmux != nil, isKnownAgent(task.agent, projectID: task.projectID),
-              agentPath(for: task.agent, projectID: task.projectID) != nil else {
+        guard tmux != nil, isReady else {
             let resolved = agent(for: task)
-            errorMessage = isKnownAgent(task.agent, projectID: task.projectID)
-                ? "Install tmux and \(resolved.displayName) first."
-                : "Agent “\(task.agent)” was not found. Choose another agent for \(task.taskID)."
+            errorMessage = "Install tmux and \(resolved.displayName) first."
             return
         }
         taskLaunch = TaskLaunchRequest(taskID: taskID, sessionID: sessionID)
@@ -454,16 +731,30 @@ extension AppModel {
 
     var promptFrame: String { state.settings.promptFrame ?? PromptTemplate.defaultFrame }
 
-    func launch(_ request: TaskLaunchRequest, model: String?, saveModel: Bool, clearContext: Bool, useWorktree: Bool) {
+    func launch(_ request: TaskLaunchRequest, agentID: String? = nil, model: String?,
+                hasExplicitModel: Bool = false, permissionMode: String? = nil, saveModel: Bool,
+                clearContext: Bool, useWorktree: Bool, placement: PanePlacement = PanePlacement()) {
         guard saveDraft(.task(request.taskID)) else { return }
         guard var task = task(request.taskID), let project = project(task.projectID) else { return }
+        let chosenAgentID = agentID ?? task.agent
+        let resolvedAgent = agent(forID: chosenAgentID, projectID: project.id)
+        guard checkNetwork(for: resolvedAgent) else { return }
+        guard tmux != nil, isKnownAgent(chosenAgentID, projectID: project.id),
+              agentPath(for: chosenAgentID, projectID: project.id) != nil else {
+            errorMessage = isKnownAgent(chosenAgentID, projectID: project.id)
+                ? "Install tmux and \(resolvedAgent.displayName) first."
+                : "Agent “\(chosenAgentID)” was not found. Choose another agent for \(task.taskID)."
+            return
+        }
         let wantsWorktree = useWorktree || task.worktree != nil
         if wantsWorktree && git == nil {
             errorMessage = "A worktree requires git."
             return
         }
-        guard ensureAgentTrusted(agentID: task.agent, projectID: project.id, proceed: { [weak self] in
-            self?.launch(request, model: model, saveModel: saveModel, clearContext: clearContext, useWorktree: useWorktree)
+        guard ensureAgentTrusted(agentID: chosenAgentID, projectID: project.id, proceed: { [weak self] in
+            self?.launch(request, agentID: agentID, model: model, hasExplicitModel: hasExplicitModel,
+                         permissionMode: permissionMode, saveModel: saveModel, clearContext: clearContext,
+                         useWorktree: useWorktree, placement: placement)
         }) else {
             return
         }
@@ -512,26 +803,35 @@ extension AppModel {
             }
             launchingTasks.remove(task.id)
             task = self.task(request.taskID) ?? task
+            let targetAgent = self.agent(forID: chosenAgentID, projectID: project.id)
+            guard checkNetwork(for: targetAgent) else { return }
+            if let id = request.sessionID, let session = record(id), usesPreviousNetwork(session) || pendingNetworkSessions.contains(id) {
+                errorMessage = "This session is waiting for network setup or uses an earlier network configuration. Launch the task in a new session."
+                return
+            }
+            let sessionModel: String? = hasExplicitModel ? model : (model ?? (chosenAgentID == task.agent ? task.model : nil))
             let cwd = wantsWorktree ? worktree : project.path
             if wantsWorktree {
                 task.branch = branch
                 task.worktree = worktree
             }
             if task.status == .new { task.status = .inProgress }
-            if saveModel, let model { task.model = model }
+            if saveModel {
+                task.agent = chosenAgentID
+                task.model = sessionModel
+            }
             record(task, TaskHistoryEntry(actor: .artel, kind: .launch,
                                           text: "Agent launched"
                                               + (request.sessionID == nil ? " in a new session" : " in session “\(self.record(request.sessionID!)?.name ?? "")”")
                                               + (wantsWorktree ? ", worktree \(branch)" : ", in the project")
-                                              + ((model ?? task.model).map { ", model \($0)" } ?? "")))
+                                              + (sessionModel.map { ", model \($0)" } ?? "")))
             let prompt = TaskPrompt.build(task: task, project: project, worktree: wantsWorktree ? worktree : nil,
                                           frame: promptFrame)
-            let sessionModel = model ?? task.model
-            let permission = agent(for: task).permissionMode(for: project.permissionMode)
+            let permission = targetAgent.permissionMode(for: permissionMode ?? targetAgent.defaultPermissionMode ?? project.permissionMode)
 
             if let sessionID = request.sessionID, var record = record(sessionID) {
                 let sameTask = record.taskID == task.taskID && record.projectID == task.projectID
-                    && record.cwd == cwd && record.agentID == task.agent
+                    && record.cwd == cwd && record.agentID == chosenAgentID
                 if sameTask && status(sessionID).activity != .exited {
                     continueInSession(record, prompt: prompt, clearContext: clearContext, model: sessionModel)
                 } else {
@@ -539,7 +839,7 @@ extension AppModel {
                     record.name = Self.sessionName(for: task)
                     record.projectID = task.projectID
                     record.taskID = task.taskID
-                    record.agentID = task.agent
+                    record.agentID = chosenAgentID
                     record.cwd = cwd
                     record.model = sessionModel
                     record.permissionMode = permission
@@ -552,25 +852,25 @@ extension AppModel {
                     saveImmediatelyAsync()
                 }
                 if !task.sessions.contains(record.id) { task.sessions.append(record.id) }
+                updateTask(task, debounce: false, statusActor: .artel)
                 focus(record.id)
             } else {
                 var record = SessionRecord(name: Self.sessionName(for: task), projectID: project.id, cwd: cwd,
-                                           agentID: task.agent, model: sessionModel,
+                                           agentID: chosenAgentID, model: sessionModel,
                                            permissionMode: permission, tabID: selectedTabID)
                 record.taskID = task.taskID
                 record.conversationID = UUID().uuidString.lowercased()
                 logOffsets[record.id] = 0
                 state.lastSessionSettings = SessionLaunchSettings(record)
                 state.sessions.append(record)
-                addPane(record.id)
+                addPane(record.id, placement: placement)
                 saveImmediatelyAsync()
                 setStatus(SessionStatus(activity: .starting), for: record.id)
-                updateTask(task, debounce: false)
-                launch(record, resume: false, prompt: prompt)
                 task.sessions.append(record.id)
-                focusedSessionID = record.id
+                updateTask(task, debounce: false, statusActor: .artel)
+                launch(record, resume: false, prompt: prompt)
+                focus(record.id)
             }
-            updateTask(task, debounce: false)
         }
     }
 
@@ -654,6 +954,14 @@ extension AppModel {
 
     func requestCommit(projectID: UUID) {
         guard let git, let project = project(projectID) else { return }
+        guard isGitRepository(project) else {
+            errorMessage = "Project “\(project.name)” isn't a git repository."
+            return
+        }
+        guard project.storeArtelInGit else {
+            errorMessage = "Keeping .artel/ in git is turned off for “\(project.name)”. Enable it in Project Settings to commit tasks."
+            return
+        }
         flushTaskSaves()
         let repoPath = project.path
         let projectName = project.name
@@ -719,6 +1027,9 @@ extension AppModel {
     }
 
     var focusedOrSelectedProjectID: UUID? {
-        selectedTask?.projectID ?? focusedProjectID
+        if section == .tasks && taskFilter.projects.count == 1 {
+            return taskFilter.projects.first
+        }
+        return selectedTask?.projectID ?? focusedProjectID
     }
 }

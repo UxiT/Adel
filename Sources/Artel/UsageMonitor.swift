@@ -7,6 +7,7 @@ import Observation
 final class UsageMonitor {
     enum Status: Equatable {
         case idle
+        case paused
         case loading
         case ok
         case noCredentials
@@ -30,7 +31,7 @@ final class UsageMonitor {
     }
 
     static let agentIDs = LimitSettings.agentIDs
-    private static let codexMinimumAutoPollInterval: TimeInterval = 300
+    private static let cliMinimumAutoPollInterval: TimeInterval = 300
 
     private(set) var states: [String: ProviderState] = [
         ClaudeCodeAgent.id: ProviderState(id: ClaudeCodeAgent.id, title: "Claude", compactTitle: "Claude",
@@ -39,12 +40,32 @@ final class UsageMonitor {
                                         systemImage: "moon.stars"),
         CodexAgent.id: ProviderState(id: CodexAgent.id, title: "Codex", compactTitle: "Codex",
                                      systemImage: "chevron.left.forwardslash.chevron.right"),
+        AntigravityAgent.id: ProviderState(id: AntigravityAgent.id, title: "Antigravity", compactTitle: "Agy",
+                                           systemImage: "sparkles"),
     ]
 
     var settings = LimitSettings()
-    var enabledAgents: Set<String> = Set(UsageMonitor.agentIDs)
+    var network = AgentNetwork() {
+        didSet {
+            guard network != oldValue else { return }
+            stop()
+            lastCodexRefreshAt = nil
+            planFetchedAt = nil
+            failures.removeAll()
+            retryAfter.removeAll()
+            for id in Self.agentIDs {
+                states[id]?.status = .idle
+                states[id]?.windows = []
+                states[id]?.updatedAt = nil
+                states[id]?.plan = nil
+            }
+        }
+    }
+    var enabledAgents: Set<String> = []
     @ObservationIgnored var environment: [String: String] = [:]
     @ObservationIgnored var codexCLI: (path: String, environment: [String: String])?
+    var agyPath: String?
+    @ObservationIgnored var ensureTunnel: (@MainActor (SeatbeltProfile) async throws -> Void)?
     @ObservationIgnored var onAlert: ((String, LimitWindow) -> Void)?
 
     @ObservationIgnored private var loops: [String: Task<Void, Never>] = [:]
@@ -53,7 +74,9 @@ final class UsageMonitor {
     @ObservationIgnored private var claudeCredentials: ClaudeCredentials?
     @ObservationIgnored private var kimiCredentials: KimiCredentials?
     @ObservationIgnored private var kimiConfiguration: KimiConfiguration?
-    @ObservationIgnored private var refreshingCodexPath: String?
+    @ObservationIgnored private var inFlight: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var directSession: URLSession?
     @ObservationIgnored private var planFetchedAt: Date?
     @ObservationIgnored private var alerted: Set<String> = []
     @ObservationIgnored private var credentialsUnavailable: Set<String> = []
@@ -68,7 +91,7 @@ final class UsageMonitor {
     }
 
     var visibleStates: [ProviderState] {
-        Self.agentIDs.filter(isShown).compactMap { states[$0] }
+        Self.agentIDs.filter(isShown).filter { $0 != AntigravityAgent.id || agyPath != nil }.compactMap { states[$0] }
     }
 
     func state(for agentID: String) -> ProviderState {
@@ -76,9 +99,8 @@ final class UsageMonitor {
     }
 
     func start() {
-        loops.values.forEach { $0.cancel() }
-        loops.removeAll()
-        if settings.enabled && isShown(CodexAgent.id) {
+        cancelRequests()
+        if settings.enabled && isShown(CodexAgent.id) && network.mode(for: CodexAgent.id) != .undecided {
             installActivationObserver()
         } else {
             removeActivationObserver()
@@ -94,6 +116,10 @@ final class UsageMonitor {
                 }
                 continue
             }
+            guard canPoll(id) else {
+                states[id]?.status = .paused
+                continue
+            }
             credentialsUnavailable.remove(id)
             loops[id] = Task { [weak self] in
                 guard let self else { return }
@@ -102,9 +128,18 @@ final class UsageMonitor {
         }
     }
 
-    func stop() {
+    private func cancelRequests() {
+        generation += 1
         loops.values.forEach { $0.cancel() }
         loops.removeAll()
+        inFlight.values.forEach { $0.cancel() }
+        inFlight.removeAll()
+        directSession?.invalidateAndCancel()
+        directSession = nil
+    }
+
+    func stop() {
+        cancelRequests()
         removeActivationObserver()
         codexSkippedWhileInactive = false
     }
@@ -119,8 +154,8 @@ final class UsageMonitor {
 
     private func autoPollInterval(for agentID: String) -> TimeInterval {
         let configured = TimeInterval(max(1, settings.intervalMinutes) * 60)
-        if agentID == CodexAgent.id {
-            return max(Self.codexMinimumAutoPollInterval, configured)
+        if agentID == CodexAgent.id || agentID == AntigravityAgent.id {
+            return max(Self.cliMinimumAutoPollInterval, configured)
         }
         return configured
     }
@@ -184,33 +219,82 @@ final class UsageMonitor {
         }
     }
 
+    private func canPoll(_ id: String) -> Bool {
+        let mode = network.mode(for: id)
+        return id == AntigravityAgent.id ? mode == .seatbelt : mode != .undecided
+    }
+
     private func refresh(_ agentID: String) async {
-        guard settings.enabled, isShown(agentID) else { return }
-        guard !credentialsUnavailable.contains(agentID) else { return }
-        if state(for: agentID).status != .ok { states[agentID]?.status = .loading }
-        switch agentID {
-        case ClaudeCodeAgent.id: await refreshClaude()
-        case KimiCodeAgent.id: await refreshKimi()
-        case CodexAgent.id: await refreshCodex()
-        default: break
+        guard !Task.isCancelled, settings.enabled, isShown(agentID), canPoll(agentID),
+              !credentialsUnavailable.contains(agentID) else { return }
+        if let pending = inFlight[agentID] { return await pending.value }
+        let current = generation
+        let request = Task {
+            guard !Task.isCancelled else { return }
+            if state(for: agentID).status != .ok { states[agentID]?.status = .loading }
+            do {
+                let profile = try network.profile(for: agentID)
+                if let profile {
+                    try await ensureTunnel?(profile)
+                }
+                switch agentID {
+                case ClaudeCodeAgent.id: await refreshClaude(profile)
+                case KimiCodeAgent.id: await refreshKimi(profile)
+                case CodexAgent.id: await refreshCodex(profile)
+                case AntigravityAgent.id:
+                    if let profile { await refreshAntigravity(profile) }
+                default: break
+                }
+            } catch {
+                recordFailure(agentID, message: error.localizedDescription, retryAfter: nil)
+            }
+        }
+        inFlight[agentID] = request
+        await request.value
+        if current == generation { inFlight[agentID] = nil }
+    }
+
+    private func refreshAntigravity(_ profile: SeatbeltProfile) async {
+        let id = AntigravityAgent.id
+        guard let path = agyPath else {
+            states[id]?.status = .error("Antigravity CLI not found")
+            return
+        }
+        let env = environment
+        let worker = Task.detached(priority: .utility) {
+            try AntigravityUsage.read(executable: path, environment: env, profile: profile)
+        }
+        let result = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, settings.enabled, isShown(id), path == agyPath else { return }
+        switch result {
+        case .success(let windows):
+            states[id]?.windows = windows
+            recordSuccess(id)
+        case .failure(AntigravityUsage.Failure.signInRequired):
+            states[id]?.windows = []
+            states[id]?.updatedAt = nil
+            states[id]?.status = .noCredentials
+            credentialsUnavailable.insert(id)
+        case .failure(let error as SeatbeltError):
+            recordFailure(id, message: error.localizedDescription, retryAfter: nil)
+        case .failure:
+            recordFailure(id, message: "Antigravity could not read account quotas using agy usage --json", retryAfter: nil)
         }
     }
 
-    private func refreshCodex() async {
+    private func refreshCodex(_ profile: SeatbeltProfile?) async {
         let id = CodexAgent.id
         guard let cli = codexCLI else {
             states[id]?.status = .error("Codex CLI not found")
             return
         }
-        guard refreshingCodexPath != cli.path else { return }
-        refreshingCodexPath = cli.path
         lastCodexRefreshAt = Date()
         codexSkippedWhileInactive = false
-        defer { if refreshingCodexPath == cli.path { refreshingCodexPath = nil } }
-        let result = await Task.detached(priority: .utility) {
-            try CodexUsage.read(executable: cli.path, environment: cli.environment)
-        }.result
-        guard settings.enabled, isShown(id), cli.path == codexCLI?.path else { return }
+        let worker = Task.detached(priority: .utility) {
+            try CodexUsage.read(executable: cli.path, environment: cli.environment, profile: profile)
+        }
+        let result = await withTaskCancellationHandler { await worker.result } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, settings.enabled, isShown(id), cli.path == codexCLI?.path else { return }
         switch result {
         case .success(let usage):
             states[id]?.windows = usage.windows
@@ -222,6 +306,8 @@ final class UsageMonitor {
             states[id]?.updatedAt = nil
             states[id]?.status = .noCredentials
             credentialsUnavailable.insert(id)
+        case .failure(let error as SeatbeltError):
+            recordFailure(id, message: error.localizedDescription, retryAfter: nil)
         case .failure(CodexUsage.Failure.timedOut):
             recordFailure(id, message: "Codex CLI timed out", retryAfter: nil)
         case .failure:
@@ -229,22 +315,27 @@ final class UsageMonitor {
         }
     }
 
-    private func refreshClaude() async {
+    private func refreshClaude(_ profile: SeatbeltProfile?) async {
         let id = ClaudeCodeAgent.id
-        if claudeCredentials == nil { claudeCredentials = await readClaudeCredentials() }
+        if claudeCredentials == nil {
+            let login = await readClaudeCredentials()
+            guard !Task.isCancelled else { return }
+            claudeCredentials = login
+        }
         guard var creds = claudeCredentials else {
             states[id]?.status = .noCredentials
             credentialsUnavailable.insert(id)
             return
         }
-        var result = await fetch(ClaudeUsage.request(ClaudeUsage.usageURL, token: creds.accessToken))
+        var result = await fetch(ClaudeUsage.request(ClaudeUsage.usageURL, token: creds.accessToken), agentID: id, profile: profile)
         if case .unauthorized = result {
-            if let fresh = await readClaudeCredentials(), fresh.accessToken != creds.accessToken {
+            if let fresh = await readClaudeCredentials(), fresh.accessToken != creds.accessToken, !Task.isCancelled {
                 creds = fresh
                 claudeCredentials = fresh
-                result = await fetch(ClaudeUsage.request(ClaudeUsage.usageURL, token: creds.accessToken))
+                result = await fetch(ClaudeUsage.request(ClaudeUsage.usageURL, token: creds.accessToken), agentID: id, profile: profile)
             }
         }
+        guard !Task.isCancelled else { return }
         switch result {
         case .ok(let data):
             do {
@@ -252,7 +343,9 @@ final class UsageMonitor {
                 recordSuccess(id)
                 if planFetchedAt.map({ Date().timeIntervalSince($0) > 3600 }) ?? true {
                     planFetchedAt = Date()
-                    if case .ok(let p) = await fetch(ClaudeUsage.request(ClaudeUsage.profileURL, token: creds.accessToken)) {
+                    let plan = await fetch(ClaudeUsage.request(ClaudeUsage.profileURL, token: creds.accessToken), agentID: id, profile: profile)
+                    guard !Task.isCancelled else { return }
+                    if case .ok(let p) = plan {
                         states[id]?.plan = ClaudeUsage.parsePlan(p) ?? ClaudeUsage.planName(creds.subscriptionType)
                     } else {
                         states[id]?.plan = ClaudeUsage.planName(creds.subscriptionType)
@@ -270,10 +363,11 @@ final class UsageMonitor {
         }
     }
 
-    private func refreshKimi() async {
+    private func refreshKimi(_ profile: SeatbeltProfile?) async {
         let id = KimiCodeAgent.id
         if kimiCredentials == nil {
             let login = await readKimiCredentials()
+            guard !Task.isCancelled else { return }
             kimiCredentials = login?.0
             kimiConfiguration = login?.1
         }
@@ -283,16 +377,17 @@ final class UsageMonitor {
             return
         }
         let url = KimiUsage.usageURL(baseURL: configuration.baseURL)
-        var result = await fetch(KimiUsage.request(url, token: creds.accessToken))
+        var result = await fetch(KimiUsage.request(url, token: creds.accessToken), agentID: id, profile: profile)
         if case .unauthorized = result {
-            if let fresh = await readKimiCredentials(), fresh.0.accessToken != creds.accessToken {
+            if let fresh = await readKimiCredentials(), fresh.0.accessToken != creds.accessToken, !Task.isCancelled {
                 creds = fresh.0
                 kimiCredentials = fresh.0
                 kimiConfiguration = fresh.1
                 let freshURL = KimiUsage.usageURL(baseURL: fresh.1.baseURL)
-                result = await fetch(KimiUsage.request(freshURL, token: creds.accessToken))
+                result = await fetch(KimiUsage.request(freshURL, token: creds.accessToken), agentID: id, profile: profile)
             }
         }
+        guard !Task.isCancelled else { return }
         switch result {
         case .ok(let data):
             do {
@@ -330,15 +425,32 @@ final class UsageMonitor {
         case failed(String, retryAfter: TimeInterval?)
     }
 
-    private func fetch(_ request: URLRequest) async -> FetchResult {
+    private func fetch(_ request: URLRequest, agentID: String, profile: SeatbeltProfile?) async -> FetchResult {
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            try Task.checkCancellation()
+            let data: Data
+            let code: Int
+            let after: TimeInterval?
+            if let profile {
+                let worker = Task.detached(priority: .utility) { try profile.fetch(request) }
+                let response = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                data = response.body
+                code = response.status
+                after = response.retryAfter
+            } else {
+                guard network.mode(for: agentID) == .direct else { throw SeatbeltError.notConfigured }
+                let session = directSession ?? URLSession(configuration: .ephemeral)
+                directSession = session
+                let (body, response) = try await session.data(for: request)
+                let http = response as? HTTPURLResponse
+                data = body
+                code = http?.statusCode ?? 0
+                after = http?.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
+            }
             switch code {
             case 200..<300: return .ok(data)
             case 401, 403: return .unauthorized
             default:
-                let after = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
                 return .failed(code == 429 ? "Too many requests (429)" : "HTTP \(code)", retryAfter: after)
             }
         } catch {

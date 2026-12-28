@@ -44,7 +44,7 @@ public enum PromptTemplate {
     public static let defaultFrame = """
     Task {{task_id}} "{{title}}" of project {{project}}.
     {{#worktree}}The working directory is the task's git worktree ({{worktree}}, branch {{branch}}). Change code only here.{{/worktree}}
-    The task's files (attachments) are in {{task_dir}}; don't edit task.md.
+    The task's files (attachments/...) are in {{task_dir}}; don't edit task.md.
 
     {{task_body}}
     """

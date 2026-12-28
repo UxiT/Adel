@@ -144,6 +144,18 @@ public struct Tmux: Sendable {
         return directory.hasPrefix("/") ? directory : nil
     }
 
+    public func currentDirectories() -> [String: String] {
+        let format = "#{session_name}:#{pane_current_path}"
+        guard let r = try? tmux(["-u", "list-sessions", "-F", format]), r.ok else { return [:] }
+        var directories: [String: String] = [:]
+        for line in r.stdout.split(separator: "\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, parts[1].hasPrefix("/") else { continue }
+            directories[String(parts[0])] = String(parts[1])
+        }
+        return directories
+    }
+
     public func captureVisiblePane(_ name: String) -> String? {
         guard let r = try? tmux(["capture-pane", "-p", "-t", "=\(name):"]), r.ok else { return nil }
         return r.stdout

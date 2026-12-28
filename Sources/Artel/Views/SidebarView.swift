@@ -2,6 +2,131 @@ import ArtelCore
 import AppKit
 import SwiftUI
 
+struct SidebarContent<Controls: View, Rows: View>: View {
+    var listFocus: FocusState<Bool>.Binding?
+    @ViewBuilder let controls: () -> Controls
+    @ViewBuilder let rows: () -> Rows
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: WindowMetrics.controlSpacing, content: controls)
+                .padding(WindowMetrics.sidebarInset)
+            if let listFocus {
+                list.focusable().focused(listFocus)
+            } else {
+                list
+            }
+        }
+    }
+
+    private var list: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 1, content: rows)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+        }
+    }
+}
+
+struct SidebarActions<Primary: View, Actions: View>: View {
+    @ViewBuilder let primary: () -> Primary
+    @ViewBuilder let actions: () -> Actions
+
+    var body: some View {
+        HStack(spacing: 2) {
+            primary()
+                .buttonStyle(WindowButtonStyle())
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 10)
+            actions()
+                .buttonStyle(IconButtonStyle())
+        }
+        .lineLimit(1)
+    }
+}
+
+struct SidebarNewLabel: View {
+    let title: String
+
+    var body: some View {
+        Label(title, systemImage: "plus")
+            .frame(maxWidth: .infinity)
+    }
+}
+
+struct SidebarSearchField: View {
+    let placeholder: String
+    @Binding var text: String
+    let focus: FocusState<Bool>.Binding
+    var shortcut: String?
+    var onExit: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField(placeholder, text: $text)
+                .textFieldStyle(.plain)
+                .focused(focus)
+                .onExitCommand {
+                    text = ""
+                    onExit?()
+                }
+            if !text.isEmpty {
+                Button { text = "" } label: {
+                    Label("Clear Search", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+            } else if let shortcut {
+                Text(shortcut).font(.caption).foregroundStyle(ArtelTheme.muted)
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .overlay(Rectangle().stroke(ArtelTheme.hairlineStrong))
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: WindowMetrics.controlHeight)
+        .hairlineBorder(focus.wrappedValue ? ArtelTheme.accent : Islands.control)
+    }
+}
+
+struct SidebarSectionHeader: View {
+    let title: String
+    let count: Int
+    var project: Project?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let project { ProjectBadge(project: project, size: 12) }
+            Text(title)
+            Text("\(count)").monospacedDigit().foregroundStyle(.tertiary)
+            Spacer(minLength: 0)
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 8)
+        .padding(.top, 10)
+        .padding(.bottom, 3)
+    }
+}
+
+struct SidebarRow<Content: View>: View {
+    let selected: Bool
+    @ViewBuilder let content: (Bool) -> Content
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            content(hovering)
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 30)
+        .background(selected ? Islands.selection : hovering ? Islands.hover : .clear)
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
 enum SidebarItem: Hashable {
     case task(String)
     case session(String)
@@ -21,7 +146,13 @@ struct SidebarItemMenu: View {
                 TaskMenu(task: task)
             }
         case .session(let id):
-            if let record = model.record(id) { SessionMenu(record: record) }
+            if let record = model.record(id) {
+                if record.isTerminal {
+                    Menu("Terminal Profile") { TerminalProfilePicker(record: record) }
+                    Divider()
+                }
+                SessionMenu(record: record)
+            }
         case .archive(let id):
             if let archive = model.noTask(id) {
                 Button("Open Overview") { model.openNoTask(archive.id) }
@@ -47,9 +178,13 @@ struct FilterMenu: View {
             }
             Section("Statuses") {
                 ForEach(TaskStatus.allCases) { s in
-                    toggle(s.title, model.taskFilter.statuses.contains(s)) {
+                    let on = model.taskFilter.statuses.contains(s)
+                    let isLast = on && model.taskFilter.statuses.count == 1
+                    toggle(s.title, on) {
+                        guard !isLast else { return }
                         model.taskFilter.statuses.formSymmetricDifference([s])
                     }
+                    .disabled(isLast)
                 }
             }
             Divider()
@@ -72,6 +207,7 @@ struct FilterMenu: View {
 struct TaskMenu: View {
     @Environment(AppModel.self) private var model
     let task: ArtelTask
+    var fromTaskWindow = false
 
     var body: some View {
         Button("Launch in New Session…") { model.requestLaunch(taskID: task.id, intoSession: nil) }
@@ -86,9 +222,12 @@ struct TaskMenu: View {
                 }
             }
         }
+        Button("Duplicate Task") { model.duplicateTask(task) }
         Divider()
         Button("Open Code in Editor") { model.openInEditor(projectID: task.projectID, root: model.codeRoot(for: task)) }
         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([task.file]) }
+        Divider()
+        Button("Delete Task…", role: .destructive) { model.requestDeleteTask(task, fromTaskWindow: fromTaskWindow) }
     }
 }
 
@@ -103,7 +242,6 @@ struct SessionMenu: View {
             Button(model.isPanel(record) ? "Stop Using as Quick Terminal" : "Use as Quick Terminal") {
                 model.toggleQuickTerminalAssignment(record)
             }
-            Menu("Terminal Profile") { TerminalProfilePicker(record: record) }
         }
         if record.taskID == nil && !record.isTerminal {
             Toggle("Keep in Archive", isOn: Binding(

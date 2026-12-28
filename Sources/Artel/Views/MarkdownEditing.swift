@@ -16,13 +16,16 @@ struct MarkdownTextEditor: NSViewRepresentable {
     var referencesForDrop: (([URL]) -> [String])?
     var pasteImage: ((Data) -> String?)?
     var completion: LinkCompletionSource?
+    var fileCompletion: [String]?
     var onExit: (() -> Void)?
     var onSubmit: (() -> Void)?
     var onSelection: ((NSRange) -> Void)?
+    var autoFocus = true
     var font: FontChoice = AppFonts.shared.settings.editor
     var codeFont: FontChoice = AppFonts.shared.settings.code
 
     final class EditorView: NSTextView {
+        var documentID = ""
         var referencesForDrop: (([URL]) -> [String])?
         var pasteImage: ((Data) -> String?)?
         var onExit: (() -> Void)?
@@ -61,12 +64,18 @@ struct MarkdownTextEditor: NSViewRepresentable {
                         return
                     }
                 } else if let tiff = pb.data(forType: .tiff) {
+                    let targetDocID = documentID
+                    let targetRange = selectedRange()
+                    let handler = pasteImage
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                         let png = Self.encodePNG(fromTIFF: tiff)
                         DispatchQueue.main.async { [weak self] in
-                            guard let self, self.window != nil, let png, let handler = self.pasteImage,
-                                  let markdown = handler(png) else { return }
-                            self.insertText(markdown, replacementRange: self.selectedRange())
+                            guard let self, self.window != nil, self.documentID == targetDocID,
+                                  let png, let markdown = handler(png) else { return }
+                            let maxLen = (self.string as NSString).length
+                            let loc = min(targetRange.location, maxLen)
+                            let len = min(targetRange.length, maxLen - loc)
+                            self.insertText(markdown, replacementRange: NSRange(location: loc, length: len))
                         }
                     }
                     return
@@ -111,9 +120,16 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if let submit = onSubmit ?? onExit, flags == .command, event.keyCode == 36 || event.keyCode == 76, window?.firstResponder === self {
-                submit()
-                return true
+            if window?.firstResponder === self {
+                if completionPopup.isVisible && event.keyCode == 53 && flags.isEmpty {
+                    completionPopup.hide()
+                    return true
+                }
+                if !completionPopup.isVisible, let submit = onSubmit ?? onExit, flags == .command,
+                   event.keyCode == 36 || event.keyCode == 76 {
+                    submit()
+                    return true
+                }
             }
             return super.performKeyEquivalent(with: event)
         }
@@ -349,8 +365,8 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let tv = notification.object as? EditorView else { return }
-            if tv.completionPopup.isVisible, DocsCompletion.query(in: tv.string, caret: tv.selectedRange().location) == nil {
-                tv.completionPopup.hide()
+            if tv.completionPopup.isVisible {
+                updateCompletions(tv)
             }
             guard parent.onSelection != nil else { return }
             let range = tv.selectedRange()
@@ -367,17 +383,32 @@ struct MarkdownTextEditor: NSViewRepresentable {
         }
 
         private func updateCompletions(_ tv: EditorView) {
-            guard let source = parent.completion, tv.selectedRange().length == 0,
-                  let query = DocsCompletion.query(in: tv.string, caret: tv.selectedRange().location) else {
+            guard tv.selectedRange().length == 0 else {
                 tv.completionPopup.hide()
                 return
             }
-            tv.completionPopup.onPick = { [weak tv] candidate in
-                guard let tv, let query = DocsCompletion.query(in: tv.string, caret: tv.selectedRange().location) else { return }
-                tv.completionPopup.hide()
-                tv.insertText(candidate.insertion, replacementRange: query.range)
+            let caret = tv.selectedRange().location
+            if let source = parent.completion,
+               let query = DocsCompletion.query(in: tv.string, caret: caret) {
+                tv.completionPopup.onPick = { [weak tv] candidate in
+                    guard let tv, let query = DocsCompletion.query(in: tv.string, caret: tv.selectedRange().location) else { return }
+                    tv.completionPopup.hide()
+                    tv.insertText(candidate.insertion, replacementRange: query.range)
+                }
+                tv.showCompletions(DocsCompletion.candidates(query, pages: source.pages, fromPage: source.page), below: query.range)
+                return
             }
-            tv.showCompletions(DocsCompletion.candidates(query, pages: source.pages, fromPage: source.page), below: query.range)
+            if let files = parent.fileCompletion, !files.isEmpty,
+               let query = FileCompletion.query(in: tv.string, caret: caret) {
+                tv.completionPopup.onPick = { [weak tv] candidate in
+                    guard let tv, let query = FileCompletion.query(in: tv.string, caret: tv.selectedRange().location) else { return }
+                    tv.completionPopup.hide()
+                    tv.insertText(candidate.insertion, replacementRange: query.range)
+                }
+                tv.showCompletions(FileCompletion.candidates(query, files: files), below: query.range)
+                return
+            }
+            tv.completionPopup.hide()
         }
     }
 
@@ -412,14 +443,20 @@ struct MarkdownTextEditor: NSViewRepresentable {
         configure(tv)
         context.coordinator.lastDocumentID = documentID
         tv.string = text
+        if let value = insertion.wrappedValue, !value.isEmpty {
+            let end = NSRange(location: (tv.string as NSString).length, length: 0)
+            tv.insertText(value, replacementRange: end)
+            DispatchQueue.main.async { insertion.wrappedValue = nil }
+        }
         context.coordinator.applyFullOrInitialHighlight(to: tv, font: font, code: codeFont)
-        if onExit != nil {
+        if autoFocus && onExit != nil {
             DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) }
         }
         return scroll
     }
 
     private func configure(_ tv: EditorView) {
+        tv.documentID = documentID
         tv.referencesForDrop = referencesForDrop
         tv.pasteImage = pasteImage
         tv.onExit = onExit
@@ -483,7 +520,8 @@ struct MarkdownTextEditor: NSViewRepresentable {
         effect.material = .menu
         effect.state = .active
         effect.wantsLayer = true
-        effect.layer?.cornerRadius = 8
+        effect.layer?.borderWidth = 1
+        effect.layer?.borderColor = NSColor.separatorColor.cgColor
         effect.layer?.masksToBounds = true
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -763,15 +801,7 @@ struct MarkdownPreview: View {
     }
 
     static func linkImports(_ s: String) -> String {
-        var out = s
-        for path in ProjectDocs.linkedPaths(in: s) {
-            let enc = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
-            out = out.replacingOccurrences(of: "](\(path))", with: "](artel-doc:\(enc))")
-            out = out.replacingOccurrences(of: "](./\(path))", with: "](artel-doc:\(enc))")
-            out = out.replacingOccurrences(of: "@\(path)", with: "[@\(path)](artel-doc:\(enc))")
-            out = out.replacingOccurrences(of: "[[@\(path)](artel-doc:\(enc))]", with: "[@\(path)]")
-        }
-        return out
+        ProjectDocs.linkImports(in: s)
     }
 
     static func docPath(_ url: URL) -> String? {
@@ -783,6 +813,7 @@ struct MarkdownPreview: View {
 
 struct MarkdownPreviewSource {
     var root: URL?
+    var fallbackRoot: URL? = nil
     var baseDir = ""
     var documentID: String
     var linkReferences = false
@@ -802,13 +833,17 @@ struct MarkdownPane: View {
     var referencesForDrop: (([URL]) -> [String])?
     var pasteImage: ((Data) -> String?)?
     var completion: LinkCompletionSource?
+    var fileCompletion: [String]?
     var onExit: (() -> Void)?
+    var onSubmit: (() -> Void)?
     var onSelection: ((NSRange) -> Void)?
+    var autoFocus = true
 
     var body: some View {
         if editing {
             MarkdownTextEditor(text: $text, documentID: source.documentID, insertion: insertion, referencesForDrop: referencesForDrop,
-                               pasteImage: pasteImage, completion: completion, onExit: onExit, onSelection: onSelection)
+                               pasteImage: pasteImage, completion: completion, fileCompletion: fileCompletion,
+                               onExit: onExit, onSubmit: onSubmit, onSelection: onSelection, autoFocus: autoFocus)
         } else {
             let front = FrontMatter.parse(text)
             let body = source.linkReferences ? MarkdownPreview.linkImports(front.body) : front.body
@@ -817,7 +852,8 @@ struct MarkdownPane: View {
                                                mdx: source.mdx, highlight: source.highlight, anchor: source.anchor,
                                                emptyText: source.emptyText,
                                                baseDir: source.baseDir),
-                root: source.root, documentID: source.documentID, onLink: source.openLink, onSelection: nil,
+                root: source.root, fallbackRoot: source.fallbackRoot, documentID: source.documentID,
+                onLink: source.openLink, onSelection: nil,
                 askAgent: source.askAgent.map { ask in
                     { selection in
                         ask(DocsPrompt.fragment(source: text, firstLine: selection.firstLine, lastLine: selection.lastLine,
@@ -841,15 +877,15 @@ struct MarkdownEditButton: View {
     var body: some View {
         if editing {
             if dirty {
-                Button("Discard Changes", action: discard)
+                Button("Discard Changes", systemImage: "arrow.uturn.backward", action: discard)
                     .help("Revert to the text on disk and stop editing")
             }
-            Button("Save", action: save)
+            Button("Save", systemImage: "square.and.arrow.down", action: save)
                 .keyboardShortcut("s")
                 .disabled(!dirty || !canSave)
                 .help("Save (⌘S)")
             Button(action: done) { Label("Done", systemImage: "checkmark") }
-                .buttonStyle(.glassProminent)
+                .buttonStyle(WindowButtonStyle(prominent: true))
                 .disabled(!canSave)
                 .keyboardShortcut(doneShortcut ? KeyboardShortcut(.return, modifiers: .command) : nil)
                 .help(doneShortcut ? "Save and return (⌘⏎)" : "Save and return to the preview (⌘⏎ or Esc)")

@@ -11,11 +11,8 @@ struct ProjectsView: View {
             if let id = model.docsProjectID, let project = model.project(id) {
                 ProjectDocsView(project: project).id(project.id)
             } else {
-                ContentUnavailableView {
-                    Label(model.state.projects.isEmpty ? "No Projects" : "Select a Project", systemImage: "folder")
-                } description: {
-                    Text(model.state.projects.isEmpty ? "Add a project folder or drag one in from Finder." : "")
-                } actions: {
+                WindowEmptyState(title: model.state.projects.isEmpty ? "No Projects" : "Select a Project",
+                                 symbol: "folder", detail: model.state.projects.isEmpty ? "Add a project folder or drag one in from Finder." : nil) {
                     if model.state.projects.isEmpty {
                         Button("Add Project…") { ProjectPicker.present(model) }
                     }
@@ -117,10 +114,13 @@ private struct ProjectDocsView: View {
                     docsSidebar
                 }
             }
-            .frame(minWidth: 240, idealWidth: 280, maxWidth: 420, maxHeight: .infinity)
+            .frame(minWidth: 220, idealWidth: 280, maxWidth: 420, maxHeight: .infinity)
+            .background(ArtelTheme.sidebar)
+            .ignoresSafeArea(.container, edges: .top)
             detail
-                .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 310, maxWidth: .infinity, maxHeight: .infinity)
                 .layoutPriority(1)
+                .ignoresSafeArea(.container, edges: .top)
         }
         .onAppear {
             reload()
@@ -162,7 +162,7 @@ private struct ProjectDocsView: View {
             debouncedSearch = query
             searchHits = hits
         }
-        .sheet(item: $newItem) { item in
+        .adelSheet(item: $newItem) { item in
             NewDocsItemSheet(project: project, docs: docs, item: item) { path, isCategory in
                 reloadDocs()
                 if isCategory { expandedCategories.insert(DocsLinks.directory(of: path)) }
@@ -174,22 +174,22 @@ private struct ProjectDocsView: View {
                 }
             }
         }
-        .sheet(item: $renaming) { node in
+        .adelSheet(item: $renaming) { node in
             RenameDocsSheet(project: project, node: node) { newPath, newLabel in
                 move(node.path, to: newPath, categoryLabel: newLabel)
             }
         }
-        .sheet(isPresented: $creatingDocs) {
+        .adelSheet(isPresented: $creatingDocs) {
             CreateDocsSheet(project: project) { reloadDocs() }
         }
-        .sheet(isPresented: $newRule) {
+        .adelSheet(isPresented: $newRule) {
             NewRuleSheet(project: project) { path in
                 reloadDocs()
                 model.docsPath = path
                 model.beginEditing(.projectFile(project.id, path), saved: (try? String(contentsOf: project.url.appendingPathComponent(path), encoding: .utf8)) ?? "")
             }
         }
-        .sheet(item: Binding(get: { model.docsAgentRequest.flatMap { $0.projectID == project.id ? $0 : nil } },
+        .adelSheet(item: Binding(get: { model.docsAgentRequest.flatMap { $0.projectID == project.id ? $0 : nil } },
                              set: { model.docsAgentRequest = $0 })) { request in
             DocsAgentSheet(project: project, request: request, pageTitle: request.page.flatMap(docs.title(of:)))
         }
@@ -209,11 +209,9 @@ private struct ProjectDocsView: View {
     private var docsSidebar: some View {
         @Bindable var model = model
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                TextField("Search documentation", text: $model.docsSearch)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($searchFocused)
-                    .onExitCommand { model.docsSearch = "" }
+            HStack(spacing: 2) {
+                SidebarSearchField(placeholder: "Search docs", text: $model.docsSearch, focus: $searchFocused)
+                    .padding(.trailing, 4)
                 Menu {
                     Button("New Page…") { newItem = NewDocsItem(category: false, parent: docs.folder ?? DocsSite.defaultFolder) }
                         .disabled(docs.folder == nil)
@@ -228,16 +226,16 @@ private struct ProjectDocsView: View {
                         Button("Create Documentation…") { creatingDocs = true }
                     }
                 } label: { Label("Create", systemImage: "plus").labelStyle(.iconOnly) }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(IconButtonStyle())
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("New page, section or context rule")
                 Button { reload() } label: { Label("Reload", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(IconButtonStyle())
                     .help("Reload documentation from disk")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .windowToolbar()
             Divider()
             if !model.docsSearch.trimmingCharacters(in: .whitespaces).isEmpty {
                 searchResults
@@ -271,7 +269,7 @@ private struct ProjectDocsView: View {
                     Text("Agent Context")
                     Spacer()
                     Button { newRule = true } label: { Label("New Rule", systemImage: "plus").labelStyle(.iconOnly) }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(IconButtonStyle())
                         .help("New rule (.claude/rules/…) — Claude Code loads it automatically")
                 }
                 .help("CLAUDE.md, context files (CLAUDE.local.md, AGENTS.md, .claude/rules/) and the specs CLAUDE.md links to")
@@ -310,6 +308,7 @@ private struct ProjectDocsView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .contextMenu(forSelectionType: String.self) { items in
             if let tag = items.first {
                 itemMenu(tag)
@@ -404,6 +403,7 @@ private struct ProjectDocsView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
         .contextMenu(forSelectionType: String.self) { items in
             if let tag = items.first { itemMenu(tag) } else { rootMenu }
         }
@@ -725,14 +725,13 @@ private struct ProjectDocsView: View {
             Button { expandedFolders = [] } label: {
                 Label("Collapse All Folders", systemImage: "arrow.down.right.and.arrow.up.left").labelStyle(.iconOnly)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(IconButtonStyle())
             .help("Collapse all folders")
             Button { reload() } label: { Label("Reload", systemImage: "arrow.clockwise").labelStyle(.iconOnly) }
-                .buttonStyle(.borderless)
+                .buttonStyle(IconButtonStyle())
                 .help("Reload")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .windowToolbar()
     }
 
     private var fileTree: some View {
@@ -876,10 +875,10 @@ private struct ContextDocRow: View {
             Spacer(minLength: 0)
             if dirty { UnsavedDot() }
             if !doc.exists {
-                Text("missing").font(.caption2).foregroundStyle(.red)
+                Text("missing").font(.caption2).foregroundStyle(ArtelTheme.crimson)
                     .help("CLAUDE.md links to a file that doesn't exist")
             } else if doc.kind == .spec && !doc.linked {
-                Image(systemName: "link.badge.plus").foregroundStyle(.orange)
+                Image(systemName: "link.badge.plus").foregroundStyle(ArtelTheme.amber)
                     .help("Not linked in CLAUDE.md — the agent won't see it on its own. Right-click → “Link in CLAUDE.md”.")
             }
         }
@@ -928,7 +927,7 @@ private struct DocPageView: View {
             if invalid {
                 Label("CLAUDE.md needs a filled-in “## Description” section — the file can't be saved without it.",
                       systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(ArtelTheme.amber)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12).padding(.bottom, 6)
             }
@@ -937,8 +936,7 @@ private struct DocPageView: View {
             }
             Divider()
             if !currentExists && !currentLoaded && !editing {
-                VStack(spacing: 10) {
-                    Text("\(path) doesn't exist").foregroundStyle(.secondary)
+                WindowEmptyState(title: "File Not Found", symbol: "doc.badge.plus", detail: path) {
                     Button("Create") { create() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -984,9 +982,24 @@ private struct DocPageView: View {
                     Text(title(text)).font(.headline).lineLimit(1)
                     if model.isDirty(key) { UnsavedDot() }
                 }
-                Text(path).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(path).font(.caption.monospaced()).foregroundStyle(ArtelTheme.muted).lineLimit(1).truncationMode(.middle)
             }
-            Spacer()
+            .frame(minWidth: 68, maxWidth: .infinity, alignment: .leading)
+            ViewThatFits(in: .horizontal) {
+                headerActions(editing: editing, invalid: invalid, text: text, currentDisk: currentDisk)
+                    .labelStyle(.titleAndIcon)
+                    .fixedSize()
+                headerActions(editing: editing, invalid: invalid, text: text, currentDisk: currentDisk)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(IconButtonStyle(size: WindowMetrics.compactHeight))
+            }
+        }
+        .controlSize(.small)
+        .windowToolbar()
+    }
+
+    private func headerActions(editing: Bool, invalid: Bool, text: String, currentDisk: String) -> some View {
+        HStack(spacing: 4) {
             if editing {
                 if role != .context {
                     Menu {
@@ -996,6 +1009,7 @@ private struct DocPageView: View {
                     } label: { Label("Link", systemImage: "link") }
                         .menuIndicator(.hidden)
                         .fixedSize()
+                        .menuStyle(.button)
                         .help("Insert a link to a page (or type [[ in the text)")
                     Button { insertImage() } label: { Label("Image", systemImage: "photo") }
                         .help("Insert an image: the file is copied to assets/ next to the page. You can also paste from the clipboard (⌘V)")
@@ -1025,13 +1039,12 @@ private struct DocPageView: View {
                     Button("Open in Code Editor") { model.openInEditor(projectID: project.id, root: project.url, files: [url]) }
                 }
             } label: { Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
+                .menuStyle(.button)
+                .buttonStyle(IconButtonStyle())
+                .help("More actions")
                 .menuIndicator(.hidden)
                 .fixedSize()
         }
-        .controlSize(.small)
-        .labelStyle(.titleAndIcon)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
     private func saveEditing() {
@@ -1286,7 +1299,7 @@ private struct DiagramPageView: View {
                         Text(title ?? DocsSite.prettify((name as NSString).deletingPathExtension)).font(.headline)
                         if model.isDirty(key) { UnsavedDot() }
                     }
-                    Text(path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                    Text(path).font(.caption.monospaced()).foregroundStyle(ArtelTheme.muted).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
                 if addon.isInstalled {
@@ -1304,13 +1317,15 @@ private struct DiagramPageView: View {
                         Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                     }
                 } label: { Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly) }
+                    .menuStyle(.button)
+                    .buttonStyle(IconButtonStyle())
+                    .help("More actions")
                     .menuIndicator(.hidden)
                     .fixedSize()
             }
             .controlSize(.small)
             .labelStyle(.titleAndIcon)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .windowToolbar()
             Divider()
             if editing {
                 ExcalidrawEditorView(json: model.draftText(key) ?? currentDisk, documentID: project.id.uuidString + path,
@@ -1385,12 +1400,9 @@ private struct NoDocsView: View {
     let pick: () -> Void
 
     var body: some View {
-        ContentUnavailableView {
-            Label("No Documentation Yet", systemImage: "book.pages")
-        } description: {
-            Text("Documentation pages are Docusaurus-compatible markdown files in a project folder (docs/ by default), with Mermaid and Excalidraw diagrams, math and admonitions. Write them yourself or hand them to an agent.")
-        } actions: {
-            Button("Create Documentation…", action: create).buttonStyle(.glassProminent)
+        WindowEmptyState(title: "No Documentation Yet", symbol: "book.pages",
+                         detail: "Documentation pages are Docusaurus-compatible Markdown files in a project folder (docs/ by default), with Mermaid and Excalidraw diagrams, math and admonitions. Write them yourself or hand them to an agent.") {
+            Button("Create Documentation…", action: create).buttonStyle(WindowButtonStyle(prominent: true))
             Button("Choose Existing Folder…", action: pick)
         }
     }
@@ -1398,7 +1410,7 @@ private struct NoDocsView: View {
 
 private struct CreateDocsSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let project: Project
     let created: () -> Void
     @State private var folder = DocsSite.defaultFolder
@@ -1406,18 +1418,18 @@ private struct CreateDocsSheet: View {
     var body: some View {
         let normalized = DocsSite.normalizeFolder(folder, root: project.url)
         VStack(alignment: .leading, spacing: 12) {
-            Text("Project Documentation").font(.title3.bold())
+            Text("Project Documentation").font(WindowMetrics.heading)
             Text("Where should the pages live? The folder is created in the project with a starter index.md page.")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 TextField("docs", text: $folder)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WindowFieldStyle())
                     .font(.body.monospaced())
                     .onSubmit { if let normalized { create(normalized) } }
                 Button("Choose…") { choose() }
             }
             Text(normalized.map { "\(project.name)/\($0.isEmpty ? "" : $0 + "/")index.md" } ?? "The folder must be inside the project")
-                .font(.caption.monospaced()).foregroundStyle(normalized == nil ? Color.red : .secondary)
+                .font(.caption.monospaced()).foregroundStyle(normalized == nil ? ArtelTheme.crimson : .secondary)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -1426,7 +1438,7 @@ private struct CreateDocsSheet: View {
                     .disabled(normalized == nil)
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 480)
     }
 
@@ -1451,7 +1463,7 @@ private struct CreateDocsSheet: View {
 
 private struct NewDocsItemSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let project: Project
     let docs: DocsSnapshot
     let item: NewDocsItem
@@ -1475,19 +1487,18 @@ private struct NewDocsItemSheet: View {
     var body: some View {
         let path = previewPath
         VStack(alignment: .leading, spacing: 12) {
-            Text(item.category ? "New Section" : item.diagram ? "New Excalidraw" : "New Page").font(.title3.bold())
+            Text(item.category ? "New Section" : item.diagram ? "New Excalidraw" : "New Page").font(WindowMetrics.heading)
             Form {
-                TextField("Title", text: $title, prompt: Text(item.category ? "Guide" : item.diagram ? "Request flow" : "Installation"))
+                WindowField("Title", text: $title, prompt: Text(item.category ? "Guide" : item.diagram ? "Request flow" : "Installation"))
                     .onChange(of: title) { _, t in if !fileNameEdited { fileName = t.isEmpty ? "" : DocsSite.slug(t) } }
-                TextField(item.category ? "Folder" : "File", text: Binding(get: { fileName }, set: { fileName = $0; fileNameEdited = true }),
+                WindowField(item.category ? "Folder" : "File", text: Binding(get: { fileName }, set: { fileName = $0; fileNameEdited = true }),
                           prompt: Text(item.category ? "guide" : item.diagram ? "request-flow" : "setup"))
                     .font(.body.monospaced())
-                Picker("Location", selection: $parent) {
-                    if let folder = docs.folder { Text("Documentation (Root)").tag(folder) }
-                    ForEach(docs.categories) { c in Text(c.title + "  —  " + c.path).tag(c.path) }
-                }
+                WindowPicker(title: "Location", selection: $parent, options:
+                    (docs.folder.map { [.init(value: $0, title: "Documentation (Root)")] } ?? []) +
+                    docs.categories.map { .init(value: $0.path, title: $0.title + "  —  " + $0.path) }, showsLabel: true)
             }
-            .formStyle(.grouped)
+            .windowForm()
             .scrollDisabled(true)
             Text(path.map { item.category ? "\($0)/index.md" : $0 } ?? " ").font(.caption.monospaced()).foregroundStyle(.secondary)
             HStack {
@@ -1498,7 +1509,7 @@ private struct NewDocsItemSheet: View {
                     .disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || path == nil)
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 480)
         .onAppear { parent = item.parent }
     }
@@ -1564,7 +1575,7 @@ private struct NewDocsItemSheet: View {
 }
 
 private struct RenameDocsSheet: View {
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let project: Project
     let node: DocsNode
     let rename: (String, String?) -> Bool
@@ -1573,14 +1584,14 @@ private struct RenameDocsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(node.isCategory ? "Rename Section" : "Rename File").font(.title3.bold())
+            Text(node.isCategory ? "Rename Section" : "Rename File").font(WindowMetrics.heading)
             Form {
                 if node.isCategory {
-                    TextField("Label", text: $label)
+                    WindowField("Label", text: $label)
                 }
-                TextField(node.isCategory ? "Folder" : "File", text: $name).font(.body.monospaced())
+                WindowField(node.isCategory ? "Folder" : "File", text: $name).font(.body.monospaced())
             }
-            .formStyle(.grouped)
+            .windowForm()
             .scrollDisabled(true)
             Text("Links to \(node.isCategory ? "the section's pages" : "this page") from other pages and from CLAUDE.md will be updated.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -1592,7 +1603,7 @@ private struct RenameDocsSheet: View {
                     .disabled(newName == nil)
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 440)
         .onAppear {
             let file = (node.path as NSString).lastPathComponent
@@ -1627,7 +1638,7 @@ private struct RenameDocsSheet: View {
 
 private struct NewRuleSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let project: Project
     let created: (String) -> Void
     @State private var name = ""
@@ -1635,9 +1646,9 @@ private struct NewRuleSheet: View {
     var body: some View {
         let path = ProjectDocs.newPath(kind: .context, name: name)
         VStack(alignment: .leading, spacing: 12) {
-            Text("New Context Rule").font(.title3.bold())
+            Text("New Context Rule").font(WindowMetrics.heading)
             TextField("style, testing…", text: $name)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(WindowFieldStyle())
                 .onSubmit { if let path { create(path) } }
             Text(path.map { "File: \($0)" } ?? " ").font(.caption.monospaced()).foregroundStyle(.secondary)
             Text("Claude Code loads .claude/rules/*.md automatically.").font(.caption).foregroundStyle(.secondary)
@@ -1649,7 +1660,7 @@ private struct NewRuleSheet: View {
                     .disabled(path == nil)
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 440)
     }
 
@@ -1670,7 +1681,7 @@ private struct NewRuleSheet: View {
 
 private struct DocsAgentSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let project: Project
     let request: DocsAgentRequest
     let pageTitle: String?
@@ -1679,7 +1690,7 @@ private struct DocsAgentSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(request.fragment == nil ? "Agent: Documentation Page" : "Agent: Page Fragment").font(.title3.bold())
+            Text(request.fragment == nil ? "Agent: Documentation Page" : "Agent: Page Fragment").font(WindowMetrics.heading)
             if let page = request.page {
                 Label { Text(pageTitle.map { "\($0) — \(page)" } ?? page).lineLimit(1).truncationMode(.middle) } icon: {
                     Image(systemName: "doc.text")
@@ -1696,22 +1707,18 @@ private struct DocsAgentSheet: View {
                     }
                     .frame(maxHeight: 110)
                     .padding(8)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                    .background(ArtelTheme.hover)
                 }
             }
             Text("What should it do?").font(.callout.weight(.medium))
             TextEditor(text: $instruction)
                 .font(.body)
                 .frame(minHeight: 90)
-                .scrollContentBackground(.hidden)
-                .padding(6)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+                .windowEditor()
             if model.enabledAgents(for: project.id).count > 1 {
-                Picker("Agent", selection: $agentID) {
-                    ForEach(model.enabledAgents(for: project.id), id: \.agentID) { Text($0.displayName).tag($0.agentID) }
-                }
-                .fixedSize()
+                WindowPicker(title: "Agent", selection: $agentID, options: model.enabledAgents(for: project.id).map {
+                    .init(value: $0.agentID, title: $0.displayName)
+                }, showsLabel: true)
             }
             Text("The session starts in the project folder (not in a worktree) and appears in Workspace. Unsaved page changes are saved before launch.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -1721,12 +1728,12 @@ private struct DocsAgentSheet: View {
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Launch") { start() }
                     .keyboardShortcut(.return, modifiers: .command)
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(WindowButtonStyle(prominent: true))
                     .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !model.isReady)
                     .help("Launch the agent (⌘⏎)")
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 520)
         .onAppear { agentID = model.suggestedAgentID }
     }

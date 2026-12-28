@@ -33,7 +33,15 @@ struct SessionCard: View {
                 VStack(spacing: 0) {
                     header(status, width: size.width, panel: panel, focused: focused)
                     ZStack {
-                        if status.activity == .exited {
+                        if model.pendingNetworkSessions.contains(record.id) {
+                            VStack(spacing: 12) {
+                                Text("Choose network access to resume this session.")
+                                Button("Network Settings…") {
+                                    model.openNetworkSettings(for: record.isTerminal ? AgentNetwork.terminalID : record.agentID)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if status.activity == .exited {
                             ExitedOverlay(record: record)
                         } else {
                             TerminalHost(record: record, epoch: model.terminalEpoch[record.id, default: 0],
@@ -148,7 +156,7 @@ struct SessionCard: View {
     private func header(_ status: SessionStatus, width: CGFloat, panel: Bool, focused: Bool) -> some View {
         let task = model.task(for: record)
         let title = task?.title ?? record.name
-        let details = record.isTerminal ? record.cwd
+        let details = record.isTerminal ? model.displayedDirectory(for: record)
             : [model.project(record.projectID)?.name, model.agent(for: record).displayName, record.model]
                 .compactMap { $0 }.joined(separator: " · ")
         return HStack(spacing: width >= 460 ? 9 : 7) {
@@ -174,14 +182,21 @@ struct SessionCard: View {
                     .help("\(title)\n\(details)")
             }
             .layoutPriority(1)
-            if record.isTerminal {
-                profileMenu(width: width)
-                if width > 400 {
-                    headerTapSurface {
-                        Text((record.cwd as NSString).abbreviatingWithTildeInPath)
-                            .font(.system(size: 12)).foregroundStyle(ArtelTheme.workspaceMuted)
-                            .truncationMode(.middle).help(record.cwd)
-                    }
+            if !record.exited, !model.pendingNetworkSessions.contains(record.id),
+               let profile = record.seatbeltProfile, !model.usesPreviousNetwork(record) {
+                Image(systemName: "lock.shield")
+                    .foregroundStyle(ArtelTheme.workspaceSecondary)
+                    .help("Seatbelt · Expected exit IP \(profile.exitIP)")
+            } else if model.usesPreviousNetwork(record) && !model.launchingSessions.contains(record.id) {
+                Label("Previous network", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(ArtelTheme.amber)
+                    .help("This session still uses its original network access and may expose your real IP. Choose a network setting, then stop and relaunch the session.")
+            }
+            if record.isTerminal && width > 400 {
+                headerTapSurface {
+                    Text((details as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size: 12)).foregroundStyle(ArtelTheme.workspaceMuted)
+                        .truncationMode(.middle).help(details)
                 }
             }
             Spacer(minLength: 0)
@@ -254,32 +269,6 @@ struct SessionCard: View {
         if model.record(record.id) != nil && model.selectedTab?.visibleLayout?.contains(record.id) == true {
             model.focus(record.id)
         }
-    }
-
-    private func profileMenu(width: CGFloat) -> some View {
-        let profile = model.state.settings.terminalProfile(for: record)
-        return Menu {
-            TerminalProfilePicker(record: record)
-        } label: {
-            HStack(spacing: 5) {
-                if width >= 280 {
-                    Text(profile.name).frame(maxWidth: min(150, width * 0.3)).fixedSize()
-                    Spacer(minLength: 0)
-                }
-                Image(systemName: "chevron.down").font(.system(size: 9))
-            }
-            .font(.system(size: 12))
-            .foregroundStyle(ArtelTheme.workspaceSecondary)
-            .padding(.horizontal, 7)
-            .frame(minWidth: width >= 280 ? 80 : nil)
-            .frame(height: 23)
-            .background(ArtelTheme.hover, in: RoundedRectangle(cornerRadius: 5))
-        }
-        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-        .fixedSize()
-        .help("Terminal profile: \(profile.name)")
-        .accessibilityLabel("Terminal profile")
-        .accessibilityValue(profile.name)
     }
 
     private func activity(_ status: SessionStatus, showTitle: Bool) -> some View {
@@ -371,9 +360,9 @@ struct ExitedOverlay: View {
             Text("Agent process exited").font(.headline)
             HStack {
                 Button("Relaunch") { model.relaunch(record) }
-                    .buttonStyle(.glassProminent)
+                    .buttonStyle(WindowButtonStyle(prominent: true))
                 Button("Close Session") { model.stopSession(record.id) }
-                    .buttonStyle(.glass)
+                    .buttonStyle(WindowButtonStyle())
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -385,14 +374,15 @@ struct DropHint: View {
     var refusal: String?
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 10).fill((accepts ? Color.accentColor : Color.red).opacity(0.18))
-            RoundedRectangle(cornerRadius: 10).strokeBorder(accepts ? Color.accentColor : Color.red, lineWidth: 3)
+            Rectangle().fill((accepts ? Color.accentColor : Color.red).opacity(0.18))
+            Rectangle().strokeBorder(accepts ? Color.accentColor : Color.red, lineWidth: 1)
             Label(accepts ? "Launch the task in this session" : refusal ?? "Session is busy. Drop onto “+” instead",
                   systemImage: accepts ? "arrow.down.doc" : "nosign")
                 .font(.headline)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .glassEffect(.regular, in: .capsule)
+                .background(ArtelTheme.paneHeader)
+                .hairlineBorder()
         }
         .allowsHitTesting(false)
     }
@@ -470,7 +460,7 @@ private struct TerminalFindBar: View {
             .help("Next match (Return)")
 
             Button("tmux") { model.searchTmuxHistory(for: sessionID) }
-                .buttonStyle(.bordered)
+                .buttonStyle(WindowButtonStyle())
                 .controlSize(.mini)
                 .help("Search full tmux history")
 

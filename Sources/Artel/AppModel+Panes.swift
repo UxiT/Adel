@@ -141,13 +141,15 @@ extension AppModel {
             errorMessage = "Install tmux first."
             return nil
         }
+        guard checkNetwork(for: nil) else { return nil }
         section = .workspace
         var dir = cwd ?? project.path
         if !FileManager.default.fileExists(atPath: dir) { dir = project.path }
         let profile = state.settings.terminalProfiles.resolve(profileID)
-        let record = SessionRecord(name: name ?? nextTerminalName(for: project), projectID: project.id, cwd: dir,
+        var record = SessionRecord(name: name ?? nextTerminalName(for: project), projectID: project.id, cwd: dir,
                                    model: nil, permissionMode: "", tabID: selectedTabID, kind: .terminal,
                                    terminalProfileID: profile.id)
+        record.awaitsTerminalPrompt = name == nil
         state.lastSessionSettings = .terminal(projectID: project.id, profileID: profile.id)
         state.sessions.append(record)
         addPane(record.id, placement: placement)
@@ -174,38 +176,41 @@ extension AppModel {
     }
 
     func launchTerminal(_ record: SessionRecord, killExisting: Bool = false) {
-        guard let tmux else { return }
         let profile = state.settings.terminalProfile(for: record)
         let loginShell = self.loginShell
-        let sessionID = record.id
-        let tmuxName = record.tmuxName
-        let cwd = record.cwd
-        launchingSessions.insert(sessionID)
-        tmuxQueue.async { [weak self] in
+        launchProcess(record, killExisting: killExisting, build: {
             let shell = profile.shell(loginShell: loginShell)
-            if killExisting { tmux.kill(tmuxName) }
-            let result = Result {
-                try tmux.newSession(
-                    name: tmuxName,
-                    cwd: cwd,
-                    env: ["SHELL": shell, "COLORTERM": "truecolor", "TERM_PROGRAM": "Adel"],
-                    command: [shell, "-l"]
-                )
+            var environment = ["SHELL": shell, "COLORTERM": "truecolor", "TERM_PROGRAM": "Adel"]
+            if record.awaitsTerminalPrompt {
+                environment[ArtelEnv.terminalID] = record.id
+                environment[ArtelEnv.socket] = AppPaths.socket.path
             }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.launchingSessions.remove(sessionID)
-                let needsReattach = self.pendingReattach.remove(sessionID) != nil
-                guard self.record(sessionID) != nil else { return }
-                switch result {
-                case .success:
-                    if needsReattach {
-                        self.terminals.discard(sessionID)
-                        self.terminalEpoch[sessionID, default: 0] += 1
-                    }
-                case .failure(let error):
-                    self.errorMessage = "Couldn't open a terminal: \(error.localizedDescription)"
-                }
+            return ([shell, "-l"], environment)
+        })
+    }
+
+    func refreshTerminalHeaderAfterReturn(_ record: SessionRecord) {
+        guard record.isTerminal, !record.exited, let tmux else { return }
+        let id = record.id
+        let epoch = terminalEpoch[id, default: 0]
+        terminalTitleChecks[id]?.cancel()
+        terminalTitleChecks[id] = Task { [weak self] in
+            defer {
+                if !Task.isCancelled { self?.terminalTitleChecks.removeValue(forKey: id) }
+            }
+            for (attempt, delay) in [200, 1200].enumerated() {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard !Task.isCancelled, self?.terminalEpoch[id, default: 0] == epoch else { return }
+                if attempt == 0 { self?.refreshTerminalDirectories() }
+                guard record.awaitsTerminalPrompt else { return }
+                let result = await Task.detached(priority: .utility) {
+                    tmux.terminalAgentPrompt(record.tmuxName)
+                }.value
+                guard !Task.isCancelled, result.recognized, let self,
+                      self.terminalEpoch[id, default: 0] == epoch else { return }
+                guard let prompt = result.prompt else { continue }
+                if var current = self.record(id), current.applyTerminalPrompt(prompt) { self.replace(current) }
+                return
             }
         }
     }

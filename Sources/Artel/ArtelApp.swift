@@ -44,15 +44,17 @@ struct AdelApp: App {
 
         Window("Task", id: TaskWindowScene.id) {
             TaskWindowScene()
+                .windowControls()
                 .environment(model)
         }
         .defaultSize(width: 1200, height: 820)
-        .windowToolbarStyle(.unified)
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .restorationBehavior(.disabled)
         .commandsRemoved()
 
         Settings {
             SettingsView()
+                .windowControls()
                 .environment(model)
                 .frame(width: 680)
         }
@@ -126,37 +128,40 @@ struct AdelCommands: Commands {
                 .keyboardShortcut("w")
                 .disabled(model.closeCommandDisabled)
         }
-        CommandGroup(before: .sidebar) {
+        CommandGroup(replacing: .sidebar) {
             ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { i, section in
                 Button(section.title) { model.section = section }
                     .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: [.command, .option])
             }
             Divider()
-        }
-        CommandGroup(replacing: .sidebar) {
-            Button("Show / Hide Tool Panel") {
+            Button("Collapse / Expand Sidebar") {
                 let key = "islands.panelVisible"
                 UserDefaults.standard.set(!(UserDefaults.standard.object(forKey: key) as? Bool ?? true), forKey: key)
             }
             .keyboardShortcut("s", modifiers: [.command, .control])
         }
         CommandMenu("Tasks") {
+            let validSelectedTask = model.selectedTask.flatMap { task in
+                model.section != .tasks || model.taskFilter.matches(task) ? task : nil
+            }
+            let commitProject = model.focusedOrSelectedProjectID.flatMap(model.project)
+            let canCommit = commitProject.map { model.isGitRepository($0) && $0.storeArtelInGit } ?? false
             Button("Search") { model.request(focus: .search) }
                 .keyboardShortcut("f")
             Button("Launch Selected Task…") {
-                if let id = model.selectedTaskID { model.requestLaunch(taskID: id, intoSession: nil) }
+                if let task = validSelectedTask { model.requestLaunch(taskID: task.id, intoSession: nil) }
             }
             .keyboardShortcut("r")
-            .disabled(model.selectedTaskID == nil)
-            Button("Open Task") { if let id = model.selectedTaskID { model.openTask(id) } }
+            .disabled(validSelectedTask == nil)
+            Button("Open Task") { if let task = validSelectedTask { model.openTask(task.id) } }
                 .keyboardShortcut("o")
-                .disabled(model.selectedTaskID == nil)
+                .disabled(validSelectedTask == nil)
             Divider()
             Button("Commit Tasks (.artel)…") {
-                if let id = model.focusedOrSelectedProjectID { model.requestCommit(projectID: id) }
+                if let project = commitProject { model.requestCommit(projectID: project.id) }
             }
             .keyboardShortcut("s", modifiers: [.command, .option])
-            .disabled(model.state.projects.isEmpty)
+            .disabled(!canCommit)
         }
         CommandMenu("Workspace") {
             Button("Find Session…") {
@@ -172,6 +177,7 @@ struct AdelCommands: Commands {
                 .disabled(model.attentionSessions.isEmpty)
             Button("Expand / Collapse") { model.toggleExpanded() }
                 .keyboardShortcut(.return)
+                .disabled(model.section != .workspace || (model.focusedSessionID == nil && model.state.expandedSessionID == nil) || model.mainWindow?.attachedSheet != nil || model.newTaskDraft != nil)
             Divider()
             Button("New Terminal") { model.splitWithTerminal(nil) }
                 .keyboardShortcut("`", modifiers: .control)

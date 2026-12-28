@@ -12,14 +12,6 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .agents: "Agents"
         }
     }
-    var symbol: String {
-        switch self {
-        case .workspace: "rectangle.grid.2x2"
-        case .projects: "folder"
-        case .tasks: "rectangle.split.3x1"
-        case .agents: "cpu"
-        }
-    }
 
     init?(name: String) {
         self.init(rawValue: name == "sessions" ? "workspace" : name)
@@ -31,9 +23,14 @@ enum AppSection: String, CaseIterable, Identifiable {
 }
 
 extension AppModel {
+    func visibleBoardStatuses() -> [TaskStatus] {
+        let filtered = TaskStatus.allCases.filter { taskFilter.statuses.contains($0) }
+        return filtered.isEmpty ? TaskStatus.allCases : filtered
+    }
+
     func boardColumns() -> [TaskStatus: [ArtelTask]] {
         var filter = taskFilter
-        filter.statuses = Set(TaskStatus.allCases)
+        if filter.statuses.isEmpty { filter.statuses = Set(TaskStatus.allCases) }
         let projectIDs = Set(state.projects.map(\.id))
         let matching = tasks.filter { projectIDs.contains($0.projectID) && filter.matches($0) }
             .sorted { $0.updated > $1.updated }
@@ -46,30 +43,33 @@ struct TaskBoardView: View {
     @FocusState private var focusedCard: String?
 
     var body: some View {
+        let statuses = model.visibleBoardStatuses()
         let columns = model.boardColumns()
-        BoardScrollView(columns: columns, focusedCard: $focusedCard)
-            .background(ArtelTheme.canvas)
-            .overlay {
-                if model.state.projects.isEmpty {
-                    ContentUnavailableView("No Projects", systemImage: "folder.badge.plus",
-                                           description: Text("Add a project (⇧⌘O) to create tasks."))
+        Group {
+            if model.state.projects.isEmpty {
+                WindowEmptyState(title: "No Projects", symbol: "folder.badge.plus",
+                                 detail: "Add a project (⇧⌘O) to create tasks.") {
+                    Button("Choose Folder…") { ProjectPicker.present(model) }
                 }
+            } else {
+                BoardScrollView(statuses: statuses, columns: columns, focusedCard: $focusedCard)
             }
-            .onChange(of: focusedCard) { _, id in
-                if let id { model.selectedTaskID = id }
-            }
-            .onMoveCommand { direction in move(direction, columns: columns) }
+        }
+        .background(ArtelTheme.canvas)
+        .onChange(of: focusedCard) { _, id in
+            if let id { model.selectedTaskID = id }
+        }
+        .onMoveCommand { direction in move(direction, statuses: statuses, columns: columns) }
     }
 
-    private func move(_ direction: MoveCommandDirection, columns: [TaskStatus: [ArtelTask]]) {
-        let statuses = TaskStatus.allCases
+    private func move(_ direction: MoveCommandDirection, statuses: [TaskStatus], columns: [TaskStatus: [ArtelTask]]) {
         guard let id = model.selectedTaskID, let task = model.task(id),
-              let col = statuses.firstIndex(of: task.status) else {
+              let col = statuses.firstIndex(of: task.status),
+              let list = columns[task.status],
+              let row = list.firstIndex(where: { $0.id == id }) else {
             focusedCard = statuses.lazy.compactMap { columns[$0]?.first?.id }.first
             return
         }
-        let list = columns[task.status] ?? []
-        let row = list.firstIndex { $0.id == id } ?? 0
         let option = NSEvent.modifierFlags.contains(.option)
         switch direction {
         case .up:
@@ -78,12 +78,19 @@ struct TaskBoardView: View {
             if row + 1 < list.count { focusedCard = list[row + 1].id }
         case .left, .right:
             let step = direction == .left ? -1 : 1
-            let target = col + step
-            guard target >= 0, target < statuses.count else { return }
             if option {
+                let target = col + step
+                guard target >= 0, target < statuses.count else { return }
                 model.setStatus(task, statuses[target])
-            } else if let other = columns[statuses[target]], !other.isEmpty {
-                focusedCard = other[min(row, other.count - 1)].id
+            } else {
+                var target = col + step
+                while target >= 0 && target < statuses.count {
+                    if let other = columns[statuses[target]], !other.isEmpty {
+                        focusedCard = other[min(row, other.count - 1)].id
+                        return
+                    }
+                    target += step
+                }
             }
         @unknown default:
             break
@@ -93,6 +100,7 @@ struct TaskBoardView: View {
 
 private struct BoardScrollView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let statuses: [TaskStatus]
     let columns: [TaskStatus: [ArtelTask]]
     var focusedCard: FocusState<String?>.Binding
     @State private var position = ScrollPosition(edge: .leading)
@@ -100,11 +108,12 @@ private struct BoardScrollView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let spacing = 12.0
-            let count = Double(TaskStatus.allCases.count)
+            let spacing = WindowMetrics.sidebarInset
+            let count = Double(max(1, statuses.count))
             let width = max(260, (geo.size.width - spacing * (count + 1)) / count)
             ScrollView(.horizontal) {
                 BoardColumnsContent(
+                    statuses: statuses,
                     columns: columns,
                     width: width,
                     spacing: spacing,
@@ -133,7 +142,7 @@ private struct BoardScrollView: View {
 
     private func scrollCue(to edge: HorizontalEdge) -> some View {
         let leading = edge == .leading
-        let title = leading ? "Show New column" : "Show Done column"
+        let title = leading ? "Show leading column" : "Show trailing column"
         return LinearGradient(colors: [ArtelTheme.canvas, ArtelTheme.canvas.opacity(0)],
                               startPoint: leading ? .leading : .trailing, endPoint: leading ? .trailing : .leading)
             .frame(width: 40)
@@ -149,8 +158,8 @@ private struct BoardScrollView: View {
                         .foregroundStyle(ArtelTheme.accent)
                 }
                 .buttonStyle(IconButtonStyle(size: 28))
-                .background(ArtelTheme.surface, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.hairlineStrong))
+                .background(ArtelTheme.surface)
+                .hairlineBorder()
                 .help(title)
             }
     }
@@ -158,6 +167,7 @@ private struct BoardScrollView: View {
 
 private struct BoardColumnsContent: View {
     @Environment(AppModel.self) private var model
+    let statuses: [TaskStatus]
     let columns: [TaskStatus: [ArtelTask]]
     let width: Double
     let spacing: Double
@@ -169,7 +179,7 @@ private struct BoardColumnsContent: View {
         let projectsByID = Dictionary(model.state.projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let showProjectName = model.state.projects.count > 1 && model.taskFilter.projects.count != 1
         HStack(alignment: .top, spacing: spacing) {
-            ForEach(TaskStatus.allCases) { status in
+            ForEach(statuses) { status in
                 BoardColumn(
                     status: status,
                     tasks: columns[status] ?? [],
@@ -209,6 +219,10 @@ private struct BoardColumn: View {
     var focusedCard: FocusState<String?>.Binding
     @State private var targeted = false
 
+    private var defaultProjectID: UUID? {
+        model.taskFilter.projects.count == 1 ? model.taskFilter.projects.first : nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
@@ -216,37 +230,63 @@ private struct BoardColumn: View {
                 Text(status.title).font(.headline)
                 Text("\(tasks.count)").font(.callout).foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
+                if status == .new && !model.state.projects.isEmpty {
+                    Button { model.requestNewTask(projectID: defaultProjectID) } label: {
+                        Label("New Task", systemImage: "plus")
+                    }
+                    .buttonStyle(IconButtonStyle())
+                    .help("New task (⌘N)")
+                } else if status == .done && tasks.contains(where: { activeByTask[$0.id] == nil && $0.worktree == nil }) {
+                    Button { model.requestClearDone() } label: {
+                        Label("Clear Done", systemImage: "trash")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(IconButtonStyle())
+                    .help("Move completed tasks without active sessions or worktrees to Trash")
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .accessibilityElement(children: .combine)
+            .windowToolbar()
+            .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isHeader)
+            Divider()
             ScrollView(.vertical) {
                 LazyVStack(spacing: 8) {
                     ForEach(tasks) { task in
+                        let session = activeByTask[task.id]
+                        let activity = session.map { model.sessionActivitySnapshot($0.id).activity }
+                        let needsAttention = session.map { model.attentionSessionIDs.contains($0.id) } ?? false
                         BoardCard(
                             task: task,
                             project: projectsByID[task.projectID],
-                            activeSession: activeByTask[task.id],
+                            activeSession: session,
+                            activity: activity,
+                            needsAttention: needsAttention,
+                            selected: model.selectedTaskID == task.id,
                             showProjectName: showProjectName,
                             focusedCard: focusedCard
                         )
                     }
                     if tasks.isEmpty {
-                        Text(targeted ? "Release to move" : "Empty")
-                            .font(.callout).foregroundStyle(.tertiary)
-                            .frame(maxWidth: .infinity, minHeight: 60)
+                        VStack(spacing: 8) {
+                            Text(targeted ? "Release to move" : "Empty")
+                                .font(.callout).foregroundStyle(.tertiary)
+                            if status == .new && !targeted && !model.state.projects.isEmpty {
+                                Button("New Task…") { model.requestNewTask(projectID: defaultProjectID) }
+                                    .buttonStyle(WindowButtonStyle())
+                                    .controlSize(.small)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 72)
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 10)
+                .padding(WindowMetrics.controlSpacing)
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(ArtelTheme.surface))
+        .background(ArtelTheme.surface)
         .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(targeted ? ArtelTheme.accent : HairlineColor.border(contrast), lineWidth: targeted ? 1.5 : 1)
+            Rectangle()
+                .strokeBorder(targeted ? ArtelTheme.accent : HairlineColor.border(contrast), lineWidth: 1)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(status.title), tasks: \(tasks.count)")
@@ -265,16 +305,25 @@ private struct BoardCard: View {
     let task: ArtelTask
     let project: Project?
     let activeSession: SessionRecord?
+    let activity: SessionActivity?
+    let needsAttention: Bool
+    let selected: Bool
     let showProjectName: Bool
     var focusedCard: FocusState<String?>.Binding
     @State private var hovering = false
 
+    private var promptSnippet: String? {
+        let lines = task.body.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") && $0 != "- [ ]" }
+        guard let first = lines.first else { return nil }
+        return first == task.title ? nil : first
+    }
+
     var body: some View {
-        let selected = model.selectedTaskID == task.id
-        let status = activeSession.map { model.status($0.id) }
-        let activity = status?.activity
-        let attention = status.flatMap { $0.activity.needsAttention ? $0.attentionColor : nil }
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let attention: Color? = needsAttention ? (activity?.color ?? ArtelTheme.amber) : nil
+        let canQuickLaunch = activeSession == nil && model.launchBlocker(for: task) == nil && model.isReady
+        let shape = Rectangle()
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 ProjectBadge(project: project, size: 14)
@@ -292,15 +341,35 @@ private struct BoardCard: View {
                     ProgressView().controlSize(.mini)
                 }
             }
-            Text(task.title).font(.system(size: 13)).lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
-            if activity != nil || showProjectName {
-                HStack(spacing: 6) {
-                    if let activity { ActivityCapsule(activity: activity) }
-                    Spacer(minLength: 0)
-                    if showProjectName, let project {
-                        Text(project.name).lineLimit(1).font(.caption).foregroundStyle(.secondary)
-                    }
+            .padding(.trailing, hovering && (activeSession != nil || canQuickLaunch) ? 24 : 0)
+            Text(task.title)
+                .font(WindowMetrics.tab)
+                .lineLimit(2)
+                .help(task.title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let snippet = promptSnippet {
+                Text(snippet)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack(spacing: 6) {
+                if let activity {
+                    ActivityBadge(activity: activity)
+                } else {
+                    Text(model.agent(for: task).displayName)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
                 }
+                Spacer(minLength: 0)
+                if showProjectName, let project {
+                    Text(project.name).lineLimit(1).font(.caption).foregroundStyle(.secondary)
+                }
+                CompactSince(date: task.updated)
+                    .font(.caption)
+                    .foregroundStyle(ArtelTheme.muted)
+                    .monospacedDigit()
             }
         }
         .padding(10)
@@ -310,11 +379,10 @@ private struct BoardCard: View {
             shape.strokeBorder(
                 selected ? ArtelTheme.accent.opacity(0.85)
                     : attention?.opacity(0.7) ?? (hovering ? ArtelTheme.hairlineStrong : HairlineColor.border(contrast)),
-                lineWidth: selected || attention != nil ? 1.5 : 1
+                lineWidth: 1
             )
         }
         .contentShape(shape)
-        .onHover { hovering = $0 }
         .focusable()
         .focused(focusedCard, equals: task.id)
         .focusEffectDisabled()
@@ -322,6 +390,28 @@ private struct BoardCard: View {
         .onTapGesture(count: 2) { model.openTask(task.id) }
         .onKeyPress(.return) { model.openTask(task.id); return .handled }
         .onKeyPress(.space) { model.openTask(task.id); return .handled }
+        .overlay(alignment: .topTrailing) {
+            if hovering {
+                if let session = activeSession {
+                    Button { model.focus(session.id) } label: {
+                        Label("Go to Session", systemImage: "terminal")
+                            .foregroundStyle(ArtelTheme.accent)
+                    }
+                    .buttonStyle(IconButtonStyle())
+                    .help("Go to session “\(session.name)”")
+                    .padding(6)
+                } else if canQuickLaunch {
+                    Button { model.requestLaunch(taskID: task.id, intoSession: nil) } label: {
+                        Label("Start Coding", systemImage: "play.fill")
+                            .foregroundStyle(ArtelTheme.accent)
+                    }
+                    .buttonStyle(IconButtonStyle())
+                    .help("Launch agent (⌘R)")
+                    .padding(6)
+                }
+            }
+        }
+        .onHover { hovering = $0 }
         .taskDragSource(task)
         .contextMenu {
             Button("Open Task") { model.openTask(task.id) }
@@ -334,7 +424,13 @@ private struct BoardCard: View {
         .accessibilityLabel("\(task.taskID), \(task.title)")
         .accessibilityValue([project?.name, activity.map { "session: \($0.title)" }].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAction { model.openTask(task.id) }
-        .accessibilityAction(named: "Launch") { model.requestLaunch(taskID: task.id, intoSession: nil) }
+        .accessibilityAction(named: activeSession != nil ? "Go to Session" : "Launch") {
+            if let session = activeSession {
+                model.focus(session.id)
+            } else if canQuickLaunch {
+                model.requestLaunch(taskID: task.id, intoSession: nil)
+            }
+        }
     }
 
     private func select() {

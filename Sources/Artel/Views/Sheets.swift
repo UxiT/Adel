@@ -3,7 +3,7 @@ import SwiftUI
 
 struct AddProjectSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let pending: PendingProject
     @State private var text = ""
     @State private var initGit = false
@@ -14,7 +14,7 @@ struct AddProjectSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add Project “\(pending.url.lastPathComponent)”").font(.title3.bold())
+            Text("Add Project “\(pending.url.lastPathComponent)”").font(WindowMetrics.heading)
             Text(pending.url.path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
 
             if notGit {
@@ -39,7 +39,7 @@ struct AddProjectSheet: View {
             HStack {
                 if offersClaudeMD && !ProjectValidator.hasDescription(text) {
                     Label("Add a description to save CLAUDE.md", systemImage: "exclamationmark.circle")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption).foregroundStyle(ArtelTheme.amber)
                 }
                 Spacer()
                 Button("Cancel") { model.pendingProject = nil; dismiss() }
@@ -61,7 +61,7 @@ struct AddProjectSheet: View {
                 }
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: offersClaudeMD ? 720 : 520, height: offersClaudeMD ? 620 : nil)
         .onAppear { text = pending.claudeMD }
     }
@@ -72,15 +72,29 @@ struct MarkdownEditor: View {
 
     var body: some View {
         MarkdownTextEditor(text: $text)
-            .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.3)))
+            .windowEditor()
+    }
+}
+
+func permissionTitle(_ mode: String) -> String {
+    switch mode {
+    case "auto": "Auto permissions"
+    case "manual": "Manual"
+    case "plan": "Plan"
+    case "read-only": "Read-only"
+    case "workspace-write": "Workspace write"
+    case "acceptEdits", "auto_edit", "accept-edits": "Accept edits"
+    case "default": "Default"
+    case "bypassPermissions": "Bypass permissions"
+    case "dontAsk": "Don’t ask"
+    case "yolo": "YOLO"
+    default: mode
     }
 }
 
 struct NewSessionSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: NewSessionRequest
     @State private var projectID: UUID?
     @State private var name = ""
@@ -96,7 +110,6 @@ struct NewSessionSheet: View {
     @State private var kind: SessionKind = .agent
     @State private var resolvedShell: String?
     @FocusState private var focus: Field?
-    @State private var hoveringLaunch = false
 
     private enum Field { case name, prompt, customModel }
 
@@ -106,7 +119,7 @@ struct NewSessionSheet: View {
     }
 
     private var isTerminal: Bool { kind == .terminal }
-    private let customTag = "__custom__"
+    private let customTag = LaunchPickers.customModel
     private var project: Project? { projectID.flatMap { model.project($0) } }
     private var agent: any CodingAgent { model.agent(forID: agentID, projectID: projectID) }
     private var canStart: Bool {
@@ -116,13 +129,12 @@ struct NewSessionSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Text(isTerminal ? "New Terminal" : "New Session").font(.system(size: 15, weight: .semibold))
+                Text(isTerminal ? "New Terminal" : "New Session").font(WindowMetrics.heading)
                 Spacer()
                 modeButton(.agent, "Agent", "asterisk")
                 modeButton(.terminal, "Terminal", "apple.terminal")
             }
-            .padding(.horizontal, 18)
-            .frame(height: 54)
+            .sheetHeader()
             Divider()
             VStack(spacing: 10) {
                 contextRow
@@ -133,7 +145,7 @@ struct NewSessionSheet: View {
                 }
                 actions.padding(.top, 5)
             }
-            .padding(.horizontal, 18)
+            .padding(.horizontal, WindowMetrics.sheetInset)
             .padding(.top, 12)
             .padding(.bottom, 17)
         }
@@ -160,15 +172,10 @@ struct NewSessionSheet: View {
     private func modeButton(_ mode: SessionKind, _ title: String, _ symbol: String) -> some View {
         Button { kind = mode } label: {
             Label(title, systemImage: symbol)
-                .fontWeight(kind == mode ? .semibold : .medium)
-                .foregroundStyle(kind == mode ? Color.primary : ArtelTheme.workspaceMuted)
+                .font(WindowMetrics.tab)
                 .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(kind == mode ? ArtelTheme.selection : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(kind == mode ? .isSelected : [])
+        .buttonStyle(WindowTabStyle(selected: kind == mode))
     }
 
     private var workingDirectory: String {
@@ -179,28 +186,11 @@ struct NewSessionSheet: View {
 
     private var contextRow: some View {
         HStack(spacing: 10) {
-            Menu {
-                Picker("Project", selection: $projectID) {
-                    ForEach(model.state.projects) { p in
-                        Label { Text(p.name) } icon: { Image(nsImage: ProjectPalette.menuImage(for: p)) }
-                            .tag(Optional(p.id))
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            } label: {
-                HStack(spacing: 7) {
-                    ProjectBadge(project: project, size: 17)
-                    Text(project?.name ?? "Project").fontWeight(.semibold).lineLimit(1)
-                    chevron
-                }
-                .frame(height: 28)
-                .contentShape(Rectangle())
-            }
-            .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
-            .accessibilityLabel("Project")
-            .accessibilityValue(project?.name ?? "")
-            .layoutPriority(1)
+            WindowPicker(title: "Project", selection: $projectID, options: model.state.projects.map {
+                .init(value: $0.id, title: $0.name, project: $0)
+            }, inline: true)
+            .frame(maxWidth: 250, alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
             Button {
                 NSWorkspace.shared.open(URL(fileURLWithPath: workingDirectory, isDirectory: true))
             } label: {
@@ -235,11 +225,9 @@ struct NewSessionSheet: View {
         let profile = profiles.resolve(profileID)
         return HStack(spacing: 10) {
             Text("Profile")
-            sessionMenu("Terminal profile", value: profile.name, selection: Binding(
+            WindowPicker(title: "Terminal profile", selection: Binding(
                 get: { profile.id }, set: { profileID = $0 }
-            )) {
-                ForEach(profiles.items) { item in Text(item.name).tag(item.id) }
-            }
+            ), options: profiles.items.map { .init(value: $0.id, title: $0.name) })
             Text(resolvedShell ?? model.loginShell)
                 .font(.system(size: 12, design: .monospaced))
                 .lineLimit(1).truncationMode(.middle)
@@ -248,8 +236,8 @@ struct NewSessionSheet: View {
         .font(.system(size: 12))
         .foregroundStyle(ArtelTheme.workspaceMuted)
         .padding(12)
-        .background(ArtelTheme.surface, in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(ArtelTheme.hairline))
+        .background(ArtelTheme.surface)
+        .windowBorder(ArtelTheme.hairline)
         .task(id: profile.shellPath) {
             let loginShell = model.loginShell
             resolvedShell = nil
@@ -280,134 +268,55 @@ struct NewSessionSheet: View {
                 }
                 .padding(.horizontal, 4)
                 .padding(.top, 7)
-            HStack(spacing: 5) {
-                sessionMenu("Agent", value: agent.displayName, icon: "chevron.left.forwardslash.chevron.right",
-                            selection: $agentID) {
-                    ForEach(model.enabledAgents(for: projectID), id: \.agentID) { agent in
-                        Text(agent.displayName).tag(agent.agentID)
-                    }
-                }
-                sessionMenu("Model", value: modelTitle, icon: "cube", selection: $model_) {
-                    ForEach(agent.models) { m in Text(m.title).tag(m.id) }
-                    Divider()
-                    Text("Other…").tag(Optional(customTag))
-                }
-                Spacer(minLength: 0)
-                sessionMenu("Permissions", value: permissionTitle, icon: "shield", filled: false,
-                            selection: $permissionMode) {
-                    ForEach(agent.permissionModes, id: \.self) { Text($0).tag($0) }
-                }
-                .layoutPriority(1)
-            }
-            .padding(.horizontal, 9)
+            LaunchPickers(projectID: projectID, agentID: $agentID, modelID: $model_, permissionMode: $permissionMode)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
             if model_ == customTag {
                 TextField("Model ID", text: $customModel)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(WindowFieldStyle(focused: focus == .customModel))
                     .focused($focus, equals: .customModel)
-                    .padding(.horizontal, 9)
-                    .padding(.top, 3)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 4)
             }
         }
-        .padding(.bottom, 9)
-        .background(ArtelTheme.surface, in: RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(focus == .prompt ? ArtelTheme.accent.opacity(0.65) : ArtelTheme.hairlineStrong)
-                .allowsHitTesting(false)
+        .padding(.bottom, 10)
+        .background(ArtelTheme.surface)
+        .windowBorder(focus == .prompt ? ArtelTheme.accent.opacity(0.85) : ArtelTheme.hairlineStrong)
+        .task(id: model_ == customTag) {
+            focus = model_ == customTag ? .customModel : .prompt
         }
-        .onChange(of: model_) { _, value in
-            if value == customTag { focus = .customModel }
-        }
-    }
-
-    private var modelTitle: String {
-        guard let model_ else { return "Default model" }
-        return agent.models.first { $0.id == model_ }?.title ?? "Other…"
-    }
-
-    private var permissionTitle: String {
-        switch permissionMode {
-        case "auto": "Auto permissions"
-        case "read-only": "Read-only"
-        case "workspace-write": "Workspace write"
-        case "acceptEdits": "Accept edits"
-        case "bypassPermissions": "Bypass permissions"
-        case "dontAsk": "Don’t ask"
-        case "yolo": "YOLO"
-        default: permissionMode
-        }
-    }
-
-    private var chevron: some View {
-        Image(systemName: "chevron.down")
-            .font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(ArtelTheme.workspaceMuted)
-    }
-
-    private func sessionMenu<Value: Hashable, Items: View>(_ title: String, value: String, icon: String? = nil,
-                                                           filled: Bool = true, selection: Binding<Value>,
-                                                           @ViewBuilder items: () -> Items) -> some View {
-        Menu {
-            Picker(title, selection: selection, content: items).pickerStyle(.inline).labelsHidden()
-        } label: {
-            HStack(spacing: 6) {
-                if let icon { Image(systemName: icon).foregroundStyle(ArtelTheme.workspaceMuted) }
-                Text(value).lineLimit(1).truncationMode(.middle)
-                chevron
-            }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(filled ? Color.primary : ArtelTheme.workspaceSecondary)
-            .padding(.horizontal, filled ? 9 : 3)
-            .frame(height: 26)
-            .background(filled ? ArtelTheme.hover : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-        }
-        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityValue(value)
-        .help("\(title) · \(value)")
     }
 
     private var actions: some View {
-        HStack(spacing: 9) {
+        let network = model.state.settings.network
+        let mode = network.mode(for: isTerminal ? AgentNetwork.terminalID : agent.agentID, base: isTerminal ? nil : agent.baseAgentID)
+        return HStack(spacing: 9) {
             if model.layout(ofTab: model.selectedTabID) != nil {
-                sessionMenu("Split", value: splitAxis == .horizontal ? "Split right" : splitAxis == .vertical ? "Split below" : "Auto split",
-                            icon: splitAxis == .vertical ? "rectangle.split.1x2" : "rectangle.split.2x1",
-                            filled: false, selection: $splitAxis) {
-                    Text("Auto split").tag(SplitAxis?.none)
-                    Text("Split right").tag(SplitAxis?.some(.horizontal))
-                    Text("Split below").tag(SplitAxis?.some(.vertical))
-                }
+                WindowPicker(title: "Split", selection: $splitAxis, options: [
+                    .init(value: nil, title: "Auto split"),
+                    .init(value: .horizontal, title: "Split right"),
+                    .init(value: .vertical, title: "Split below")
+                ], icon: splitAxis == .vertical ? "rectangle.split.1x2" : "rectangle.split.2x1")
             }
             if !isTerminal {
                 Toggle("Archive for 7 days", isOn: $archivesNoTask)
-                    .toggleStyle(.checkbox)
                     .controlSize(.small)
                     .font(.system(size: 12))
                     .foregroundStyle(ArtelTheme.workspaceSecondary)
-                    .tint(ArtelTheme.workspaceMuted)
                     .help("Keep a copy of the hook log and transcript in .artel/no-task/ to reopen this session or add it to the board.")
             }
             Spacer(minLength: 0)
             Button("Cancel") { dismiss() }
-                .buttonStyle(OutlineButtonStyle())
                 .keyboardShortcut(.cancelAction)
             Button(action: start) {
                 HStack(spacing: 10) {
-                    Text(isTerminal ? "Open" : "Launch").fontWeight(.semibold)
-                    Text("⌘↩").font(.system(size: 12, weight: .medium)).opacity(0.7).accessibilityHidden(true)
+                    Text(mode == .undecided ? "Set Up Network…" : isTerminal ? "Open" : "Launch").fontWeight(.semibold)
+                    Text("⌘↩").font(WindowMetrics.label).opacity(0.7).accessibilityHidden(true)
                 }
-                .padding(.horizontal, 13)
-                .frame(height: 29)
-                .foregroundStyle(ArtelTheme.onSolid)
-                .background(ArtelTheme.accent, in: RoundedRectangle(cornerRadius: 6))
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WindowButtonStyle(prominent: true))
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(!canStart)
-            .opacity(canStart ? (hoveringLaunch ? 0.86 : 1) : 0.4)
-            .onHover { hoveringLaunch = $0 }
         }
     }
 
@@ -448,11 +357,13 @@ struct NewSessionSheet: View {
 
     private func start() {
         guard canStart, let p = project else { return }
+        guard model.checkNetwork(for: isTerminal ? nil : agent) else { return }
         let chosen = model_ == customTag ? customModel.trimmingCharacters(in: .whitespaces) : model_
         let trimmedName = name.trimmingCharacters(in: .whitespaces)
         if isTerminal {
             model.startTerminal(project: p, cwd: workingDirectory,
-                                name: trimmedName.isEmpty ? nil : trimmedName, profileID: profileID,
+                              name: trimmedName.isEmpty || trimmedName == defaultName(kind, in: p) ? nil : trimmedName,
+                              profileID: profileID,
                                 placement: PanePlacement(axis: splitAxis, target: request.placement.target))
             dismiss()
             return
@@ -468,33 +379,33 @@ struct NewSessionSheet: View {
 
 struct ProjectSettingsSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     @State var project: Project
 
     var body: some View {
         let isGit = model.isGitRepository(project)
         VStack(alignment: .leading, spacing: 12) {
-            Text("Project Settings").font(.title3.bold())
+            Text("Project Settings").font(WindowMetrics.heading)
             Form {
-                TextField("Name", text: $project.name)
+                WindowField("Name", text: $project.name)
                 LabeledContent("Folder") { Text(project.path).textSelection(.enabled).foregroundStyle(.secondary) }
                 ProjectIconRow(project: $project)
                 LabeledContent("Color") {
                     ColorSwatches(selection: $project.colorIndex)
                 }
-                Picker("Permission Mode", selection: Binding(
+                WindowPicker(title: "Permission Mode", selection: Binding(
                     get: { model.agent.permissionMode(for: project.permissionMode) },
-                    set: { project.permissionMode = $0 })) {
-                    ForEach(model.agent.permissionModes, id: \.self) { Text($0).tag($0) }
-                }
-                Picker("Default Model", selection: Binding(
+                    set: { project.permissionMode = $0 }
+                ), options: model.agent.permissionModes.map {
+                    .init(value: $0, title: permissionTitle($0))
+                }, showsLabel: true)
+                WindowPicker(title: "Default Model", selection: Binding(
                     get: { project.defaultModel(for: model.agent.agentID) },
-                    set: { project.defaultModel = $0 })) {
-                    ForEach(model.agent.models) { m in Text(m.title).tag(m.id) }
-                }
-                TextField("Task Prefix", text: $project.taskPrefix)
+                    set: { project.defaultModel = $0 }
+                ), options: model.agent.models.map { .init(value: $0.id, title: $0.title) }, showsLabel: true)
+                WindowField("Task Prefix", text: $project.taskPrefix)
                 if isGit {
-                    TextField("Base Branch", text: Binding(get: { project.baseBranch ?? "" },
+                    WindowField("Base Branch", text: Binding(get: { project.baseBranch ?? "" },
                                                              set: { project.baseBranch = $0.isEmpty ? nil : $0 }),
                               prompt: Text("current repository branch"))
                 }
@@ -502,7 +413,7 @@ struct ProjectSettingsSheet: View {
                 DocsFolderRow(project: $project)
                 if isGit {
                     Toggle("Keep .artel/ in git", isOn: $project.storeArtelInGit)
-                        .help("When off, .artel/ is added to the project's .gitignore")
+                        .help("When off, .artel/ ignores itself locally via .artel/.gitignore so the repository stays clean")
                 } else {
                     LabeledContent("Git") {
                         Text("not a repository: tasks run in the project folder, without worktrees or diffs")
@@ -510,7 +421,7 @@ struct ProjectSettingsSheet: View {
                     }
                 }
             }
-            .formStyle(.grouped)
+            .windowForm()
             HStack {
                 Button("Documentation…") {
                     dismiss()
@@ -528,7 +439,7 @@ struct ProjectSettingsSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 520)
     }
 }
@@ -565,26 +476,56 @@ private struct ProjectIconRow: View {
 
 struct InstallSheet: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let request: InstallRequest
+    @State private var launch: (command: [String], environment: [String: String])?
+    @State private var failure: String?
     @State private var exitCode: Int32?
     @State private var finished = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(request.title).font(.title3.bold())
+            Text(request.title).font(WindowMetrics.heading)
             Text(request.command).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
-            CommandTerminal(command: request.command, environment: model.loginEnvironment) { code in
-                exitCode = code
-                finished = true
+            Group {
+                if let launch {
+                    CommandTerminal(command: launch.command, environment: launch.environment) { code in
+                        exitCode = code
+                        finished = true
+                    }
+                } else if let failure {
+                    Text(failure).foregroundStyle(ArtelTheme.crimson)
+                } else {
+                    ProgressView("Preparing installation…")
+                        .task {
+                            let network = model.state.settings.network
+                            let env = model.loginEnvironment
+                            let command = [model.loginShell, "-l", "-c", request.command]
+                            let id = request.agentID ?? AgentNetwork.terminalID
+                            do {
+                                try await model.ensureSeatbeltTunnel(for: id, base: nil)
+                                let result = try await Task.detached {
+                                    try network.prepare(command, environment: env, agentID: id, base: nil)
+                                }.value
+                                try Task.checkCancellation()
+                                guard try model.state.settings.network.profile(for: id) == result.profile else {
+                                    throw SeatbeltError.notConfigured
+                                }
+                                launch = (result.command, result.environment)
+                            } catch {
+                                failure = error.localizedDescription
+                                finished = true
+                            }
+                        }
+                }
             }
             .frame(minHeight: 320)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .clipped()
             HStack {
                 if finished {
-                    Label(exitCode == 0 ? "Done" : "Exited with code \(exitCode.map(String.init) ?? "?")",
+                    Label(failure != nil ? "Installation blocked" : exitCode == 0 ? "Done" : "Exited with code \(exitCode.map(String.init) ?? "?")",
                           systemImage: exitCode == 0 ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                        .foregroundStyle(exitCode == 0 ? .green : .red)
+                        .foregroundStyle(exitCode == 0 ? ArtelTheme.emerald : ArtelTheme.crimson)
                 } else {
                     ProgressView().controlSize(.small)
                     Text("Running…").foregroundStyle(.secondary)
@@ -597,8 +538,72 @@ struct InstallSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
+        .padding(WindowMetrics.sheetInset)
         .frame(width: 720, height: 480)
+    }
+}
+
+struct TunnelPasswordSheet: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismissPanel) private var dismiss
+    let request: TunnelPasswordRequest
+    @State private var password = ""
+    @State private var connecting = false
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("SSH Password for “\(request.server.displayName)”").font(WindowMetrics.heading)
+            Text("Enter the SSH password for \(request.server.connectionSummary). It is kept in memory for this session only and is never saved to Keychain or disk.")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            SecureField("SSH password", text: $password)
+                .textFieldStyle(WindowFieldStyle())
+                .disabled(connecting)
+                .onSubmit { connect() }
+            if let error {
+                Text(error).font(.callout).foregroundStyle(ArtelTheme.crimson)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if connecting {
+                    ProgressView().controlSize(.small)
+                    Text("Connecting tunnel…").font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Cancel") {
+                    model.tunnelPasswordRequest = nil
+                    dismiss()
+                    request.onCancel()
+                }
+                .keyboardShortcut(.cancelAction)
+                Button("Connect") { connect() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(connecting || password.isEmpty)
+            }
+        }
+        .padding(WindowMetrics.sheetInset)
+        .frame(width: 440)
+    }
+
+    private func connect() {
+        guard !connecting, !password.isEmpty else { return }
+        connecting = true
+        error = nil
+        let entered = password
+        let server = request.server
+        Task {
+            do {
+                try await model.tunnels.ensureTunnel(for: server, passwordOverride: entered)
+                model.tunnelPasswordRequest = nil
+                dismiss()
+                request.onSubmit()
+                model.usage.refreshNow()
+            } catch {
+                self.error = error.localizedDescription
+                connecting = false
+            }
+        }
     }
 }
 
@@ -610,13 +615,13 @@ struct ColorSwatches: View {
             ForEach(0..<ProjectPalette.swatches.count, id: \.self) { i in
                 let chosen = ProjectPalette.index(selection) == i
                 Button { selection = i } label: {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    Rectangle()
                         .fill(ProjectPalette.color(i).gradient)
                         .frame(width: 20, height: 20)
                         .padding(2)
                         .overlay {
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(chosen ? Color.primary : .clear, lineWidth: 2)
+                            Rectangle()
+                                .strokeBorder(chosen ? Color.primary : .clear, lineWidth: 1)
                         }
                 }
                 .buttonStyle(.plain)

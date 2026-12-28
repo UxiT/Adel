@@ -42,6 +42,9 @@ struct TaskDiffView: View {
         if let branch = task?.branch {
             return branch
         }
+        if task != nil {
+            return "Working Tree (shared project folder)"
+        }
         return "Working Tree"
     }
 
@@ -79,6 +82,9 @@ struct TaskDiffView: View {
         }
         .padding(12)
         .task { await load() }
+        .onChange(of: model.cachedBaseBranches[projectID]) { _, _ in
+            Task { await load() }
+        }
     }
 
     private func fileSection(_ item: LoadedFileDiff, rootURL: URL?) -> some View {
@@ -98,8 +104,8 @@ struct TaskDiffView: View {
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(kindColor(f.kind))
                             .frame(width: 16, height: 16)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(kindColor(f.kind).opacity(0.14)))
-                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(kindColor(f.kind).opacity(0.32), lineWidth: 1))
+                            .background(kindColor(f.kind).opacity(0.14))
+                            .hairlineBorder(kindColor(f.kind).opacity(0.32))
                         Text(f.path)
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.primary)
@@ -145,8 +151,8 @@ struct TaskDiffView: View {
                 PatchText(parsed: item.parsed)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ArtelTheme.hairline, lineWidth: 1))
+        .clipped()
+        .hairlineBorder(ArtelTheme.hairline)
     }
 
     private func miniDiffBar(additions: Int, deletions: Int) -> some View {
@@ -155,7 +161,7 @@ struct TaskDiffView: View {
         let addBlocks = total == 0 ? 0 : Int((Double(additions) / Double(total) * Double(blocks)).rounded())
         return HStack(spacing: 1.5) {
             ForEach(0..<blocks, id: \.self) { index in
-                RoundedRectangle(cornerRadius: 1)
+                Rectangle()
                     .fill(total == 0 ? ArtelTheme.hairlineStrong
                           : index < addBlocks ? ArtelTheme.emerald : ArtelTheme.crimson)
                     .frame(width: 4, height: 6)
@@ -195,11 +201,13 @@ struct TaskDiffView: View {
 
         let result: Result<([LoadedFileDiff], ChangeSummary, URL), Error> = await Task.detached(priority: .userInitiated) {
             Result {
-                let hasWorktree = wt.map { FileManager.default.fileExists(atPath: $0) } ?? false
                 let diffs: [FileDiff]
                 let ahead: Int
                 let rootURL: URL
-                if hasWorktree, let wt {
+                if let wt {
+                    guard FileManager.default.fileExists(atPath: wt) else {
+                        throw ArtelError.git("Worktree directory not found on disk: \(wt)")
+                    }
                     diffs = try git.taskDiff(worktree: wt, base: base)
                     ahead = git.commitsAhead(in: wt, base: base)
                     rootURL = URL(fileURLWithPath: wt)
@@ -250,23 +258,20 @@ private struct DiffFileFeedbackButton: View {
     @State private var feedbackText = ""
 
     var body: some View {
-        if model.activeSession(for: task) != nil {
+        if let session = model.activeSession(for: task) {
+            let blocker = model.diffFeedbackBlocker(for: session)
             Button {
                 feedbackText = ""
                 showingPopover = true
             } label: {
                 Label("Ask Agent…", systemImage: "bubble.left.and.text.bubble.right")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(ArtelTheme.accent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(ArtelTheme.accent.opacity(0.12)))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(ArtelTheme.accent.opacity(0.28), lineWidth: 1))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(WindowButtonStyle())
+            .controlSize(.small)
+            .disabled(blocker != nil)
             .fixedSize()
-            .help("Send feedback about this file to the active agent session")
-            .popover(isPresented: $showingPopover, arrowEdge: .bottom) {
+            .help(blocker ?? "Send feedback about this file to the active agent session")
+            .adelPopover(isPresented: $showingPopover, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Feedback on")
@@ -280,9 +285,7 @@ private struct DiffFileFeedbackButton: View {
                     TextEditor(text: $feedbackText)
                         .font(.system(size: 12))
                         .frame(minHeight: 72, maxHeight: 120)
-                        .padding(4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.surfaceSubtle))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.hairlineStrong, lineWidth: 1))
+                        .windowEditor()
                     HStack {
                         Spacer()
                         Button("Cancel") { showingPopover = false }
@@ -293,6 +296,7 @@ private struct DiffFileFeedbackButton: View {
                             model.sendDiffFeedback(file: filePath, comment: comment, task: task)
                         }
                         .keyboardShortcut(.return, modifiers: .command)
+                        .buttonStyle(WindowButtonStyle(prominent: true))
                         .disabled(feedbackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
@@ -453,7 +457,7 @@ struct PatchText: View {
                     Button("Show all \(allLines.count) lines") {
                         showAllLines = true
                     }
-                    .buttonStyle(.link)
+                    .buttonStyle(WindowLinkStyle())
                     .font(.caption)
                     Spacer()
                 }

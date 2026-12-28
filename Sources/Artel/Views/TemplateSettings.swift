@@ -18,11 +18,7 @@ struct TemplateSettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Picker("", selection: $which) {
-                ForEach(Which.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            WindowSegments(selection: $which, options: Which.allCases.map { ($0, $0.rawValue) })
 
             switch which {
             case .prompt: promptEditor
@@ -47,7 +43,7 @@ struct TemplateSettingsView: View {
         .onDisappear {
             flushPendingSaves()
         }
-        .sheet(isPresented: $preview) { PromptPreview(frame: frameDraft) }
+        .adelSheet(isPresented: $preview) { PromptPreview(frame: frameDraft) }
     }
 
     private var frameBinding: Binding<String> {
@@ -122,7 +118,7 @@ struct TemplateSettingsView: View {
             if !missing.isEmpty {
                 Label("\(missing.map { "{{\($0)}}" }.joined(separator: ", ")) is missing — the agent won't get the task text.",
                       systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption).foregroundStyle(ArtelTheme.amber)
             }
             DisclosureGroup("Placeholders") {
                 VStack(alignment: .leading, spacing: 2) {
@@ -153,11 +149,17 @@ struct TemplateSettingsView: View {
 
     private var taskEditor: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("The text every new task starts with.").font(.caption).foregroundStyle(.secondary)
+            Text("Optional text every new task starts with. Leave empty for a blank prompt.")
+                .font(.caption).foregroundStyle(.secondary)
             MarkdownEditor(text: taskBinding).frame(minHeight: 320)
             HStack {
+                Button("Insert Structured Template") {
+                    taskDraft = ArtelTask.structuredBodyTemplate
+                    commitTask(taskDraft)
+                }
+                .disabled(taskDraft == ArtelTask.structuredBodyTemplate)
                 Spacer()
-                Button("Reset to Default") {
+                Button("Reset to Blank") {
                     taskDraft = ArtelTask.bodyTemplate()
                     commitTask(taskDraft)
                 }
@@ -169,7 +171,7 @@ struct TemplateSettingsView: View {
 
 struct PromptPreview: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dismissPanel) private var dismiss
     let frame: String
     @State private var withWorktree = false
 
@@ -179,7 +181,7 @@ struct PromptPreview: View {
             HStack {
                 Text("Preview — \(task.taskID)").font(.headline)
                 Spacer()
-                Toggle("With worktree", isOn: $withWorktree).toggleStyle(.checkbox)
+                Toggle("With worktree", isOn: $withWorktree)
             }
             ScrollView {
                 Text(TaskPrompt.build(task: task, project: project,
@@ -190,7 +192,8 @@ struct PromptPreview: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
             }
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+            .background(ArtelTheme.surface)
+            .windowBorder()
             HStack { Spacer(); Button("Close") { dismiss() }.keyboardShortcut(.defaultAction) }
         }
         .padding(16)

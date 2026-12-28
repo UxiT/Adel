@@ -218,8 +218,9 @@ import Testing
     @Test func existingSelectionGainsCodexOnce() throws {
         let data = Data(#"{"visibleAgents":["kimi"]}"#.utf8)
         var settings = try JSONDecoder.artel.decode(LimitSettings.self, from: data)
-        #expect(settings.visibleAgents == [KimiCodeAgent.id, CodexAgent.id])
+        #expect(settings.visibleAgents == [KimiCodeAgent.id, CodexAgent.id, AntigravityAgent.id])
         settings.setVisible(CodexAgent.id, false)
+        settings.setVisible(AntigravityAgent.id, false)
         let decoded = try JSONDecoder.artel.decode(LimitSettings.self, from: JSONEncoder.artel.encode(settings))
         #expect(decoded.visibleAgents == [KimiCodeAgent.id])
     }
@@ -290,7 +291,7 @@ import Testing
 @Suite struct AgentAvailability {
     @Test func allEnabledByDefault() throws {
         let settings = try JSONDecoder.artel.decode(AppSettings.self, from: Data("{}".utf8))
-        #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id])
+        #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id, AntigravityAgent.id, GeminiAgent.id])
         #expect(settings.effectiveDefaultAgentID == ClaudeCodeAgent.id)
     }
 
@@ -300,16 +301,18 @@ import Testing
         #expect(!settings.isAgentEnabled(ClaudeCodeAgent.id))
         #expect(settings.effectiveDefaultAgentID == KimiCodeAgent.id)
         let decoded = try JSONDecoder.artel.decode(AppSettings.self, from: JSONEncoder.artel.encode(settings))
-        #expect(decoded.enabledAgentIDs == [KimiCodeAgent.id, CodexAgent.id])
+        #expect(decoded.enabledAgentIDs == [KimiCodeAgent.id, CodexAgent.id, AntigravityAgent.id, GeminiAgent.id])
     }
 
     @Test func lastAgentStaysEnabled() {
         var settings = AppSettings()
+        settings.setAgentEnabled(AntigravityAgent.id, false)
+        settings.setAgentEnabled(GeminiAgent.id, false)
         settings.setAgentEnabled(CodexAgent.id, false)
         settings.setAgentEnabled(KimiCodeAgent.id, false)
         settings.setAgentEnabled(ClaudeCodeAgent.id, false)
         #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id])
-        settings.disabledAgents = [ClaudeCodeAgent.id, KimiCodeAgent.id, CodexAgent.id]
+        settings.disabledAgents = CodingAgents.builtInIDs
         #expect(settings.enabledAgentIDs == [ClaudeCodeAgent.id])
     }
 }

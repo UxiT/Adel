@@ -141,7 +141,8 @@ public struct CustomAgentConfig: Codable, Equatable, Hashable, Sendable, Identif
             if !validChars || !startsValid {
                 issues.append("Agent id must use lowercase letters, digits, '-' or '_' and start with a letter or digit")
             }
-            if CodingAgents.builtInIDs.contains(trimmedID) {
+            let standalone = CodingAgents.legacyStandaloneIDs.contains(trimmedID) && normalizedOptional(extends) == nil
+            if CodingAgents.builtInIDs.contains(trimmedID) && !standalone {
                 issues.append("Agent id '\(trimmedID)' is reserved for a built-in agent")
             }
         }
@@ -150,10 +151,10 @@ public struct CustomAgentConfig: Codable, Equatable, Hashable, Sendable, Identif
         }
         if let ext = normalizedOptional(extends) {
             if !CodingAgents.builtInIDs.contains(ext) {
-                issues.append("Unknown base agent '\(ext)' (expected claude, kimi, or codex)")
+                issues.append("Unknown base agent '\(ext)' (expected claude, kimi, codex, agy, or gemini)")
             }
         } else if normalizedOptional(executable) == nil {
-            issues.append("Specify either 'extends' (claude, kimi, or codex) or 'executable'")
+            issues.append("Specify either 'extends' or 'executable'")
         }
         return issues
     }
@@ -373,7 +374,7 @@ public struct CustomAgent: CodingAgent, Identifiable, Equatable, Hashable, Senda
 
     public var effectiveHookDriver: String? {
         switch config.hooks {
-        case .inherit: return baseAgentID
+        case .inherit: return baseAgent?.supportsHooks == true ? baseAgentID : nil
         case .none: return nil
         case .claude: return ClaudeCodeAgent.id
         case .kimi: return KimiCodeAgent.id
@@ -424,7 +425,9 @@ public struct CustomAgent: CodingAgent, Identifiable, Equatable, Hashable, Senda
     }
 
     private func profileCommand(base: any CodingAgent, spec: LaunchSpec) -> [String] {
-        var cmd = base.command(for: spec)
+        var launch = spec
+        if promptDelivery == .paste { launch.initialPrompt = nil }
+        var cmd = base.command(for: launch)
         var injected: [String] = []
         if base.agentID == ClaudeCodeAgent.id,
            let sp = config.systemPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !sp.isEmpty {
@@ -441,10 +444,12 @@ public struct CustomAgent: CodingAgent, Identifiable, Equatable, Hashable, Senda
             insertMarkers = ["--add-dir", "--session"]
         case CodexAgent.id:
             insertMarkers = ["--", "resume"]
+        case AntigravityAgent.id, GeminiAgent.id:
+            insertMarkers = ["--add-dir", "--include-directories", "--conversation", "--resume"]
         default:
             insertMarkers = []
         }
-        if let idx = cmd.firstIndex(where: { insertMarkers.contains($0) }) {
+        if let idx = cmd.firstIndex(where: { insertMarkers.contains($0) || $0.hasPrefix("--prompt-interactive=") }) {
             cmd.insert(contentsOf: injected, at: idx)
         } else {
             cmd.append(contentsOf: injected)
@@ -716,8 +721,8 @@ public enum CustomAgentTemplates {
     )
 
     public static let customCLI = CustomAgentConfig(
-        id: "gemini",
-        name: "Gemini CLI",
+        id: "gemini-custom",
+        name: "Custom Gemini CLI",
         description: "Standalone terminal CLI agent configured via argument template.",
         icon: "sparkles",
         enabled: true,
@@ -731,10 +736,22 @@ public enum CustomAgentTemplates {
         hooks: .none
     )
 
+    public static let antigravity = CustomAgentConfig(
+        id: "agy-custom",
+        name: "Custom Antigravity",
+        description: "Run the native agy CLI. Configure its Seatbelt profile in Settings → Network.",
+        icon: "sparkles",
+        executable: "agy",
+        args: ["--no-server"],
+        promptMode: .paste,
+        hooks: .none
+    )
+
     public static let all: [Template] = [
         Template(id: "code-reviewer", title: "Code Reviewer (Claude)", subtitle: "Read-only review profile", config: codeReviewer),
         Template(id: "architect", title: "Architect (Claude)", subtitle: "Design & planning profile", config: architect),
         Template(id: "codex-fixer", title: "Bug Fixer (Codex)", subtitle: "Focused workspace-write profile", config: codexFixer),
         Template(id: "custom-cli", title: "Standalone CLI (Gemini)", subtitle: "External CLI without hooks", config: customCLI),
+        Template(id: "agy", title: "Antigravity (agy)", subtitle: "Native CLI without hooks", config: antigravity),
     ]
 }

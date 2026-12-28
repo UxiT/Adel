@@ -21,7 +21,7 @@ private struct LimitMeter: View {
         let filled = window.usedSegments(outOf: segments)
         HStack(spacing: compact ? 1 : 2) {
             ForEach(0..<segments, id: \.self) { index in
-                RoundedRectangle(cornerRadius: compact ? 0.5 : 1)
+                Rectangle()
                     .fill(index < filled ? tint : ArtelTheme.hairline)
                     .aspectRatio(1, contentMode: .fit)
             }
@@ -52,6 +52,7 @@ struct SidebarLimits: View {
                                 .foregroundStyle(window.workspaceTint)
                         } else {
                             switch state.status {
+                            case .paused: Text("Paused")
                             case .noCredentials: Text("Not signed in")
                             case .needsLogin: Text("Sign in to the CLI")
                             case .error: Text("Unavailable")
@@ -68,8 +69,7 @@ struct SidebarLimits: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(showDetails ? Islands.selection : hovering ? Islands.hover : .clear,
-                        in: RoundedRectangle(cornerRadius: 6))
+            .background(showDetails ? Islands.selection : hovering ? Islands.hover : .clear)
             .padding(.vertical, 7)
             .contentShape(Rectangle())
         }
@@ -78,7 +78,7 @@ struct SidebarLimits: View {
         .overlay(alignment: .top) { Divider() }
         .padding(.horizontal, 12)
         .help("Subscription usage and reset times")
-        .popover(isPresented: $showDetails) { LimitsDetails().environment(model) }
+        .adelPopover(isPresented: $showDetails) { LimitsDetails().environment(model) }
     }
 }
 
@@ -119,7 +119,7 @@ struct LimitsIndicator: View {
         }
         .buttonStyle(.plain)
         .help("AI subscription limits")
-        .popover(isPresented: $showDetails, arrowEdge: .top) { LimitsDetails().environment(model) }
+        .adelPopover(isPresented: $showDetails, arrowEdge: .top) { LimitsDetails().environment(model) }
     }
 }
 
@@ -132,10 +132,12 @@ private struct LimitsHeadline: View {
                 .font(.caption.bold())
                 .labelStyle(.titleAndIcon)
             switch state.status {
+            case .paused:
+                Text("Paused").font(.caption).foregroundStyle(.secondary)
             case .noCredentials:
                 Text("Not signed in").font(.caption).foregroundStyle(.secondary)
             case .needsLogin:
-                Text("Sign in to the CLI").font(.caption).foregroundStyle(.orange)
+                Text("Sign in to the CLI").font(.caption).foregroundStyle(ArtelTheme.amber)
             default:
                 if state.headline.isEmpty {
                     HStack(spacing: 4) {
@@ -165,7 +167,7 @@ private struct LimitsHeadline: View {
                 }
             }
             if case .error = state.status {
-                Image(systemName: "exclamationmark.circle").font(.caption).foregroundStyle(.orange)
+                Image(systemName: "exclamationmark.circle").font(.caption).foregroundStyle(ArtelTheme.amber)
             }
         }
         .padding(.vertical, 2)
@@ -207,6 +209,7 @@ struct LimitsDetails: View {
                 } label: {
                     Label("Visible agents", systemImage: "slider.horizontal.3")
                 }
+                .toggleStyle(.automatic)
                 .menuStyle(.button)
                 .menuIndicator(.hidden)
                 .buttonStyle(IconButtonStyle(size: 24))
@@ -333,6 +336,15 @@ private struct LimitStatusMessage: View {
 
     var body: some View {
         switch state.status {
+        case .paused where state.id == AntigravityAgent.id:
+            Text("Choose Seatbelt for Antigravity in Settings → Network to check Gemini quotas through your proxy.")
+                .font(.system(size: 11)).foregroundStyle(ArtelTheme.workspaceSecondary)
+        case .paused:
+            Text("Choose network access for \(state.title) in Settings → Network to check limits.")
+                .font(.system(size: 11)).foregroundStyle(ArtelTheme.workspaceSecondary)
+        case .noCredentials where state.id == AntigravityAgent.id:
+            Text("Sign in to Antigravity with a Google account, then click Refresh.")
+                .font(.system(size: 11)).foregroundStyle(ArtelTheme.workspaceSecondary)
         case .noCredentials where state.id == CodexAgent.id:
             Text("Run `codex login` and sign in with ChatGPT, then click Refresh. API keys don't include subscription limits.")
                 .font(.system(size: 11)).foregroundStyle(ArtelTheme.workspaceSecondary)
@@ -365,7 +377,6 @@ struct LimitsSettingsView: View {
             Section("Agents in the Shared Segment") {
                 ForEach(model.usage.availableAgentIDs, id: \.self) { id in
                     Toggle(model.usage.state(for: id).title, isOn: visibilityBinding(id))
-                        .toggleStyle(.checkbox)
                         .disabled(!model.state.settings.limits.enabled)
                 }
             }
@@ -373,18 +384,18 @@ struct LimitsSettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Text("Adel reads the existing Claude Code and Kimi Code logins. macOS may ask for Keychain access for Claude. Codex CLI reports limits when signed in with ChatGPT.")
                 .font(.caption).foregroundStyle(.secondary)
-            Picker("Refresh every", selection: $model.state.settings.limits.intervalMinutes) {
-                ForEach([1, 2, 5, 10, 15, 30], id: \.self) { Text("\($0) min").tag($0) }
-            }
+            Text("Antigravity reports Gemini quotas through agy usage --json only with Seatbelt enabled. The separate Gemini CLI shows its quota in /stats model.")
+                .font(.caption).foregroundStyle(.secondary)
+            WindowPicker(title: "Refresh every", selection: $model.state.settings.limits.intervalMinutes,
+                         options: [1, 2, 5, 10, 15, 30].map { .init(value: $0, title: "\($0) min") }, showsLabel: true)
             .disabled(!model.state.settings.limits.enabled)
             Toggle("Notify when a limit is nearly used up", isOn: $model.state.settings.limits.alerts)
                 .disabled(!model.state.settings.limits.enabled)
-            Picker("Threshold (remaining below)", selection: $model.state.settings.limits.thresholdRemaining) {
-                ForEach([5, 10, 15, 20, 25, 30, 50], id: \.self) { Text("\($0)%").tag($0) }
-            }
+            WindowPicker(title: "Threshold (remaining below)", selection: $model.state.settings.limits.thresholdRemaining,
+                         options: [5, 10, 15, 20, 25, 30, 50].map { .init(value: $0, title: "\($0)%") }, showsLabel: true)
             .disabled(!model.state.settings.limits.enabled || !model.state.settings.limits.alerts)
         }
-        .formStyle(.grouped)
+        .windowForm()
     }
 
     private func visibilityBinding(_ agentID: String) -> Binding<Bool> {

@@ -317,6 +317,9 @@
     const generation = ++renderGeneration;
     const root = document.getElementById('content');
     const style = document.documentElement.style;
+    if (options.theme) {
+      for (const [key, value] of Object.entries(options.theme)) style.setProperty('--' + key, value);
+    }
     if (options.font) style.setProperty('--font', options.font);
     if (options.fontSize) style.setProperty('--font-size', `${options.fontSize}px`);
     if (options.codeFont) style.setProperty('--code-font', options.codeFont);

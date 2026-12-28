@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 
 enum TaskPageMetrics {
-    static let gutter: CGFloat = 32
+    static let gutter = WindowMetrics.documentInset
 
     static func shortDateTime(_ date: Date) -> String {
         Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
@@ -25,55 +25,59 @@ struct TaskSidebar: View {
     let project: Project
 
     var body: some View {
-        ScrollView { fields }
-    }
-
-    private var fields: some View {
-        let current = model.task(task.id) ?? task
-        return VStack(alignment: .leading, spacing: 22) {
-                SidebarField("Status") { StatusMenu(task: current) }
-                SidebarField("Session") { sessionValue(current) }
-                SidebarField("Agent") {
-                    AgentMenu(agentID: model.taskBinding(task, \.agent), model_: model.taskBinding(task, \.model),
-                              projectID: task.projectID)
-                }
-                SidebarField("Model") {
-                    ModelMenu(model_: model.taskBinding(task, \.model),
-                              agent: model.agent(forID: current.agent, projectID: task.projectID))
-                }
-                SidebarField("Working Copy") { workingCopy(current) }
-                SidebarField("Project") {
-                    HStack(spacing: 6) {
-                        ProjectBadge(project: project, size: 14)
-                        Text(project.name).lineLimit(1)
+        VStack(spacing: 0) {
+            StatusMenu(task: task)
+                .padding(WindowMetrics.sectionSpacing)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    LabeledContent("Session") { sessionValue(task) }
+                    Divider()
+                    AgentField(agentID: model.taskBinding(task, \.agent), model_: model.taskBinding(task, \.model),
+                               projectID: task.projectID, showsLabel: true)
+                    ModelField(model_: model.taskBinding(task, \.model),
+                               agent: model.agent(forID: task.agent, projectID: task.projectID), showsLabel: true)
+                    LabeledContent("Working Copy") { workingCopy(task) }
+                    Divider()
+                    VStack(spacing: 10) {
+                        HStack {
+                            Text("Created").foregroundStyle(ArtelTheme.workspaceMuted)
+                            Spacer()
+                            Text(TaskPageMetrics.shortDateTime(task.created))
+                                .help(task.created.formatted(date: .complete, time: .shortened))
+                        }
+                        HStack {
+                            Text("Modified").foregroundStyle(ArtelTheme.workspaceMuted)
+                            Spacer()
+                            RelativeDate(date: task.updated)
+                        }
                     }
+                    .font(.system(size: 12))
+                    .foregroundStyle(ArtelTheme.workspaceSecondary)
+                    Button { NSWorkspace.shared.open(task.directory) } label: {
+                        Label("Task Folder", systemImage: "folder")
+                    }
+                    .buttonStyle(WindowLinkStyle())
+                    .help("Open the task folder: task.md, history, attachments and logs")
                 }
-                SidebarField("Created") {
-                    Text(TaskPageMetrics.shortDateTime(current.created))
-                        .help(current.created.formatted(date: .complete, time: .shortened))
-                }
-                SidebarField("Modified") { RelativeDate(date: current.updated) }
-                Button { NSWorkspace.shared.open(current.directory) } label: {
-                    Label("Task Folder", systemImage: "folder")
-                }
-                .buttonStyle(SidebarLinkStyle())
-                .help("Open the task folder: task.md, history, attachments and logs")
+                .padding(WindowMetrics.sectionSpacing)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 20)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .labeledContentStyle(TaskSidebarFieldStyle())
     }
 
     @ViewBuilder
     private func sessionValue(_ task: ArtelTask) -> some View {
         if let s = model.activeSession(for: task) {
-            let activity = model.status(s.id).activity
+            let activity = model.sessionActivitySnapshot(s.id).activity
             VStack(alignment: .leading, spacing: 6) {
-                ActivityCapsule(activity: activity)
+                ActivityBadge(activity: activity)
                 Button { model.focus(s.id) } label: {
                     Label(s.name, systemImage: "terminal")
                 }
-                .buttonStyle(SidebarLinkStyle())
+                .buttonStyle(WindowLinkStyle())
                 .help("Go to the session")
             }
         } else if model.launchingTasks.contains(task.id) {
@@ -103,62 +107,18 @@ struct TaskSidebar: View {
     }
 }
 
-struct SidebarField<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
-
-    init(_ title: String, @ViewBuilder content: () -> Content) {
-        self.title = title
-        self.content = content()
-    }
-
-    var body: some View {
+private struct TaskSidebarFieldStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.system(size: 13, weight: .medium))
-            content
+            configuration.label
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(ArtelTheme.controlText)
+            configuration.content
                 .font(.system(size: 13))
-                .foregroundStyle(ArtelTheme.muted)
+                .foregroundStyle(ArtelTheme.workspaceSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
-    }
-}
-
-struct SidebarLinkStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        Hovering { hover in
-            configuration.label
-                .font(.system(size: 13))
-                .foregroundStyle(ArtelTheme.accent)
-                .opacity(configuration.isPressed ? 0.6 : 1)
-                .underline(hover)
-                .lineLimit(1)
-        }
-    }
-}
-
-private struct Hovering<Content: View>: View {
-    @ViewBuilder let content: (Bool) -> Content
-    @State private var hover = false
-
-    var body: some View {
-        content(hover).onHover { hover = $0 }
-    }
-}
-
-private struct MenuValueLabel: View {
-    let text: String
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(text).lineLimit(1)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-        }
-    }
-}
-
-private extension View {
-    func plainMenu() -> some View {
-        menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
     }
 }
 
@@ -167,103 +127,11 @@ private struct StatusMenu: View {
     let task: ArtelTask
 
     var body: some View {
-        Menu {
-            ForEach(TaskStatus.allCases) { s in
-                Button { model.setStatus(task, s) } label: {
-                    if s == task.status { Label(s.title, systemImage: "checkmark") } else { Text(s.title) }
-                }
-            }
-        } label: {
-            StatusPill(status: task.status)
-        }
-        .plainMenu()
+        WindowPicker(title: "Status", selection: Binding(
+            get: { task.status }, set: { model.setStatus(task, $0) }
+        ), options: TaskStatus.allCases.map { .init(value: $0, title: $0.title) },
+                     icon: task.status.symbol, showsLabel: true, tint: task.status.color)
         .help("Change the status")
-        .accessibilityLabel("Status: \(task.status.title)")
-    }
-}
-
-struct StatusPill: View {
-    let status: TaskStatus
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: status.symbol).font(.system(size: 10, weight: .bold))
-            Text(status.title)
-        }
-        .font(.system(size: 12, weight: .semibold))
-        .foregroundStyle(ArtelTheme.onSolid)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .background(Capsule().fill(status.color))
-    }
-}
-
-private struct AgentMenu: View {
-    @Environment(AppModel.self) private var app
-    @Binding var agentID: String
-    @Binding var model_: String?
-    var projectID: UUID? = nil
-
-    var body: some View {
-        let known = app.isKnownAgent(agentID, projectID: projectID)
-        let title = known ? app.agent(forID: agentID, projectID: projectID).displayName : "\(agentID) (missing)"
-        Menu {
-            ForEach(app.enabledAgents(for: projectID), id: \.agentID) { agent in
-                Button {
-                    TaskSettingsFields.switchAgent(to: agent.agentID, agentID: $agentID, model: $model_,
-                                                   resolvedAgent: agent)
-                } label: {
-                    if agent.agentID == agentID { Label(agent.displayName, systemImage: "checkmark") } else { Text(agent.displayName) }
-                }
-            }
-        } label: {
-            MenuValueLabel(text: title)
-                .foregroundStyle(known ? Color.primary : Color.orange)
-        }
-        .plainMenu()
-        .help(known ? "The coding agent the task is launched with" : "Custom agent '\(agentID)' was not found; choose another agent")
-    }
-}
-
-private struct ModelMenu: View {
-    @Binding var model_: String?
-    let agent: any CodingAgent
-
-    var body: some View {
-        let choices = agent.models.filter { $0.id != nil }
-        let known = model_ == nil || choices.contains { $0.id == model_ }
-        VStack(alignment: .leading, spacing: 6) {
-            Menu {
-                Button { model_ = nil } label: { item("Ask at Launch", model_ == nil) }
-                Divider()
-                ForEach(choices) { m in
-                    Button { model_ = m.id } label: { item(m.title, m.id == model_) }
-                }
-                Divider()
-                Button { if known { model_ = "" } } label: { item("Other…", !known) }
-            } label: {
-                MenuValueLabel(text: title(known: known, choices: choices))
-            }
-            .plainMenu()
-            .help("The model passed to the agent; Ask at Launch chooses it in the launch dialog")
-            if !known {
-                TextField("Model ID", text: Binding(get: { model_ ?? "" }, set: { model_ = $0 }))
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
-                    .frame(maxWidth: 200)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func item(_ title: String, _ selected: Bool) -> some View {
-        if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
-    }
-
-    private func title(known: Bool, choices: [AgentModel]) -> String {
-        guard let id = model_ else { return "Ask at Launch" }
-        if known { return choices.first { $0.id == id }?.title ?? id }
-        return "Other"
     }
 }
 
@@ -285,10 +153,10 @@ struct BranchChip: View {
             .help("Copy the branch name")
         }
         .font(.callout.monospaced())
-        .foregroundStyle(.tint)
+        .foregroundStyle(ArtelTheme.accent)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.14)))
+        .background(ArtelTheme.accent.opacity(0.14))
         .textSelection(.enabled)
         .onChange(of: branch) { _, _ in copied = false }
     }
@@ -298,46 +166,105 @@ struct TaskActivityPane: View {
     @Environment(AppModel.self) private var model
     let task: ArtelTask
     @State private var tab = "history"
+    @State private var userSelectedTab = false
     @State private var entries: [TaskHistoryEntry] = []
+    @State private var events: [HookEvent] = []
+    @State private var logFiles: [URL] = []
     @State private var loadGeneration = 0
+    @State private var refreshID = 0
     @State private var activeTaskID = ""
 
     var body: some View {
         let current = model.task(task.id) ?? task
-        let hasGit = current.worktree != nil || (model.project(current.projectID).map(model.isGitRepository) ?? false)
-        let showDiff = tab == "diff" && hasGit
+        let isGit = model.project(current.projectID).map(model.isGitRepository) ?? false
+        let showChangesTab = current.worktree != nil
+            || (isGit && current.status == .inProgress && model.activeSession(for: current) != nil)
+        let hasOutput = !events.isEmpty || !logFiles.isEmpty
+        let availableTabs = tabs(hasOutput: hasOutput, hasLogs: !logFiles.isEmpty, hasChanges: showChangesTab)
+        let effectiveTab = availableTabs.contains(where: { $0.id == tab })
+            ? tab
+            : (hasOutput ? "output" : "history")
         VStack(alignment: .leading, spacing: 0) {
-            UnderlineTabs(tabs: tabs(current, hasGit: hasGit), selection: $tab)
-                .padding(.horizontal, TaskPageMetrics.gutter)
-                .padding(.top, 10)
-            if showDiff {
+            HStack(spacing: 8) {
+                UnderlineTabs(tabs: availableTabs, selection: Binding(
+                    get: { effectiveTab },
+                    set: {
+                        userSelectedTab = true
+                        tab = $0
+                    }
+                ))
+                if effectiveTab == "output" || effectiveTab == "logs" {
+                    Button {
+                        refreshID += 1
+                        load()
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(IconButtonStyle(size: 22))
+                    .help("Reload captured output and logs")
+                    .padding(.trailing, TaskPageMetrics.gutter)
+                }
+            }
+            .padding(.leading, TaskPageMetrics.gutter)
+            .padding(.trailing, effectiveTab == "output" || effectiveTab == "logs" ? 0 : TaskPageMetrics.gutter)
+            .padding(.top, 10)
+            switch effectiveTab {
+            case "output":
+                ScrollView {
+                    SessionOutputSummary(events: events, onOpenLogs: logFiles.isEmpty ? nil : {
+                        userSelectedTab = true
+                        tab = "logs"
+                    })
+                    .padding(.horizontal, TaskPageMetrics.gutter)
+                    .padding(.vertical, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            case "diff":
                 TaskDiffView(task: current).id(task.id)
                     .padding(.horizontal, TaskPageMetrics.gutter - 12)
-            } else {
+            case "logs":
+                SessionLogsBrowser(files: logFiles, baseDirectory: current.directory, refreshID: refreshID)
+            default:
                 HistoryFeed(task: current, entries: entries)
             }
         }
         .onAppear {
             activeTaskID = task.id
+            userSelectedTab = false
             load()
         }
         .onChange(of: task.id) { _, newID in
             tab = "history"
+            userSelectedTab = false
             entries = []
+            events = []
+            logFiles = []
             activeTaskID = newID
             load()
         }
+        .onChange(of: showChangesTab) { _, shown in
+            if !shown && tab == "diff" {
+                tab = !events.isEmpty || !logFiles.isEmpty ? "output" : "history"
+            }
+        }
         .onChange(of: model.historyVersion) { _, _ in load() }
+        .onChange(of: model.taskLogsVersion) { _, _ in
+            refreshID += 1
+            load()
+        }
         .onDisappear {
             loadGeneration += 1
             activeTaskID = ""
         }
     }
 
-    private func tabs(_ task: ArtelTask, hasGit: Bool) -> [UnderlineTabs.Tab] {
-        var tabs = [UnderlineTabs.Tab(id: "history", title: "History", count: entries.count)]
-        if hasGit { tabs.append(.init(id: "diff", title: "Code Changes", count: nil)) }
-        return tabs
+    private func tabs(hasOutput: Bool, hasLogs: Bool, hasChanges: Bool) -> [UnderlineTabs.Tab] {
+        var list: [UnderlineTabs.Tab] = []
+        if hasOutput { list.append(.init(id: "output", title: "Output", count: nil)) }
+        if hasChanges { list.append(.init(id: "diff", title: "Code Changes", count: nil)) }
+        if hasLogs { list.append(.init(id: "logs", title: "Logs", count: logFiles.count)) }
+        list.append(.init(id: "history", title: "History", count: entries.count))
+        return list
     }
 
     private func load() {
@@ -346,11 +273,25 @@ struct TaskActivityPane: View {
         loadGeneration += 1
         let generation = loadGeneration
         Task {
-            let fresh = await Task.detached(priority: .userInitiated) {
-                TaskHistory.timeline(for: target)
+            let loaded = await Task.detached(priority: .userInitiated) { () -> ([TaskHistoryEntry], [HookEvent], [URL]) in
+                let timeline = TaskHistory.timeline(for: target)
+                let capturedEvents = TaskStore.events(for: target)
+                let logs = TaskStore.logFiles(for: target)
+                return (timeline, capturedEvents, logs)
             }.value
             guard generation == loadGeneration, activeTaskID == targetID else { return }
-            if fresh != entries { entries = fresh }
+            if loaded.0 != entries { entries = loaded.0 }
+            if loaded.1 != events { events = loaded.1 }
+            if loaded.2 != logFiles { logFiles = loaded.2 }
+            if !userSelectedTab {
+                if !loaded.1.isEmpty {
+                    tab = "output"
+                } else if target.worktree != nil {
+                    tab = "diff"
+                } else {
+                    tab = "history"
+                }
+            }
         }
     }
 }
@@ -366,29 +307,25 @@ struct UnderlineTabs: View {
     @Binding var selection: String
 
     var body: some View {
-        HStack(spacing: 26) {
+        HStack(spacing: WindowMetrics.controlSpacing) {
             ForEach(tabs) { tab in
                 let selected = tab.id == selection || (tabs.count == 1)
                 Button { selection = tab.id } label: {
                     HStack(spacing: 5) {
                         Text(tab.title)
-                        if let count = tab.count { Text("\(count)").monospacedDigit() }
+                        if let count = tab.count {
+                            Text("\(count)").monospacedDigit().foregroundStyle(ArtelTheme.workspaceMuted)
+                        }
                     }
-                    .font(.system(size: 14))
-                    .foregroundStyle(selected ? .primary : .secondary)
-                    .padding(.vertical, 9)
-                    .overlay(alignment: .bottom) {
-                        if selected { Rectangle().fill(Color.primary.opacity(0.85)).frame(height: 2) }
-                    }
-                    .contentShape(Rectangle())
+                    .font(WindowMetrics.tab)
+                    .padding(.horizontal, 6)
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                .buttonStyle(WindowTabStyle(selected: selected))
             }
             Spacer(minLength: 0)
         }
         .background(alignment: .bottom) {
-            Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1)
+            Rectangle().fill(ArtelTheme.hairline).frame(height: 1)
         }
     }
 }
@@ -466,7 +403,7 @@ private struct HistoryGroupRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(RoundedRectangle(cornerRadius: 6).fill(hover ? Color.primary.opacity(0.045) : .clear))
+        .background(hover ? Color.primary.opacity(0.045) : .clear)
         .onHover { hover = $0 }
         .accessibilityElement(children: .combine)
     }
@@ -481,24 +418,28 @@ private struct HistoryGroupRow: View {
 
 private struct ActorAvatar: View {
     let actor: TaskHistoryEntry.Actor
-    private let size: CGFloat = 30
+
+    private var tint: Color {
+        switch actor {
+        case .artel: ArtelTheme.workspaceSecondary
+        case .operator: ArtelTheme.accent
+        case .agent: ArtelTheme.amber
+        }
+    }
 
     var body: some View {
         Group {
             switch actor {
-            case .artel:
-                Circle().fill(Color.gray.gradient)
-                    .overlay(Text("A").font(.system(size: 15, weight: .bold, design: .rounded)).foregroundStyle(.white))
-            case .operator:
-                Circle().fill(Color.accentColor.gradient)
-                    .overlay(Image(systemName: "person.fill").font(.system(size: 14)).foregroundStyle(.white))
-            case .agent:
-                Circle().fill(Color.orange.gradient)
-                    .overlay(Image(systemName: "sparkle").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white))
+            case .artel: Text("A")
+            case .operator: Image(systemName: "person.fill")
+            case .agent: Image(systemName: "sparkle")
             }
         }
-        .frame(width: size, height: size)
-        .clipShape(Circle())
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(tint)
+        .frame(width: 28, height: 28)
+        .background(tint.opacity(0.09))
+        .windowBorder(tint.opacity(0.18))
         .accessibilityHidden(true)
     }
 }
@@ -512,11 +453,11 @@ private struct HistoryItem: View {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 Image(systemName: symbol)
                     .font(.system(size: 12))
-                    .foregroundStyle(entry.kind == .conflict ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(entry.kind == .conflict ? AnyShapeStyle(ArtelTheme.crimson) : AnyShapeStyle(.secondary))
                     .frame(width: 15)
                 Text(headline).fixedSize(horizontal: false, vertical: true)
                 if entry.kind == .artifact, let file = entry.file {
-                    Button("Open") { openFile(file) }.buttonStyle(.link)
+                    Button("Open") { openFile(file) }.buttonStyle(WindowLinkStyle())
                 }
             }
             .font(.system(size: 13))
@@ -524,7 +465,7 @@ private struct HistoryItem: View {
                 detail
                     .padding(.leading, 14)
                     .overlay(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 1.5).fill(Color.secondary.opacity(0.35)).frame(width: 3)
+                        Rectangle().fill(Color.secondary.opacity(0.35)).frame(width: 3)
                     }
                     .padding(.leading, 6)
             }
@@ -567,7 +508,7 @@ private struct HistoryItem: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
+                        .background(ArtelTheme.selection)
                 }
             })
         case .comment:

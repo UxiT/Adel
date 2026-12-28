@@ -22,31 +22,8 @@ struct CompactableLabel: View {
     }
 }
 
-struct OutlineButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        OutlineButton(configuration: configuration)
-    }
-
-    private struct OutlineButton: View {
-        let configuration: ButtonStyleConfiguration
-        @State private var hovering = false
-        @Environment(\.isEnabled) private var enabled
-
-        var body: some View {
-            configuration.label
-                .padding(.horizontal, 10)
-                .frame(height: 28)
-                .background(RoundedRectangle(cornerRadius: 6).fill(configuration.isPressed ? Islands.control : hovering ? Islands.hover : .clear))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Islands.control))
-                .contentShape(Rectangle())
-                .opacity(enabled ? 1 : 0.5)
-                .onHover { hovering = $0 }
-        }
-    }
-}
-
 struct IconButtonStyle: ButtonStyle {
-    var size: CGFloat = 26
+    var size: CGFloat = WindowMetrics.iconSize
     var on = false
 
     func makeBody(configuration: Configuration) -> some View {
@@ -64,7 +41,7 @@ struct IconButtonStyle: ButtonStyle {
             configuration.label
                 .labelStyle(.iconOnly)
                 .frame(minWidth: size, minHeight: size)
-                .background(RoundedRectangle(cornerRadius: 6).fill(
+                .background(Rectangle().fill(
                     configuration.isPressed ? Islands.control : on ? Islands.selection : hovering ? Islands.hover : .clear))
                 .contentShape(Rectangle())
                 .opacity(enabled ? 1 : 0.4)
@@ -88,18 +65,19 @@ struct WindowDragArea: View {
 
 struct PanelHeader: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
     @Binding var visible: Bool
 
     var body: some View {
         HStack(spacing: 4) {
-            if model.section != .workspace {
-                Text(model.section.title).font(.headline).lineLimit(1)
-            }
             Spacer(minLength: 0)
+            WorkspaceLaunchMenu()
             if model.section == .workspace {
-                WorkspaceLaunchMenu()
                 AgentSessionsOptionsMenu()
             }
+            Button { openSettings() } label: { Label("Settings", systemImage: "gearshape") }
+                .buttonStyle(IconButtonStyle())
+                .help("Settings (⌘,)")
             SidebarToggle(visible: $visible)
         }
         .padding(.leading, trafficLightsWidth)
@@ -114,41 +92,44 @@ struct SidebarToggle: View {
 
     var body: some View {
         Button { visible.toggle() } label: {
-            Label(visible ? "Hide Sidebar" : "Show Sidebar", systemImage: "sidebar.left")
+            Label(visible ? "Collapse Sidebar" : "Expand Sidebar", systemImage: "sidebar.left")
         }
         .buttonStyle(IconButtonStyle())
-        .help("Toggle sidebar (⌃⌘S)")
+        .help(visible ? "Collapse sidebar (⌃⌘S)" : "Expand sidebar (⌃⌘S)")
     }
 }
 
-private struct SectionSwitcher: View {
+private struct SectionTabs: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
-        HStack(spacing: 4) {
+        ViewThatFits(in: .horizontal) {
+            tabs(fontSize: 13, inset: 5)
+            tabs(fontSize: 12, inset: 3)
+        }
+        .background(alignment: .bottom) {
+            Rectangle().fill(ArtelTheme.hairline).frame(height: 1)
+        }
+        .padding(.horizontal, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Sections")
+    }
+
+    private func tabs(fontSize: CGFloat, inset: CGFloat) -> some View {
+        HStack(spacing: 0) {
             ForEach(Array(AppSection.allCases.enumerated()), id: \.element) { index, section in
                 let selected = model.section == section
                 Button { model.section = section } label: {
-                    Label(section.title, systemImage: section.symbol)
-                        .foregroundStyle(selected ? Color.primary : ArtelTheme.muted)
+                    Text(section.title)
+                        .fixedSize()
+                        .padding(.horizontal, inset)
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(IconButtonStyle(size: 30, on: selected))
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                .buttonStyle(WindowTabStyle(selected: selected))
                 .help("\(section.title) (⌥⌘\(index + 1))")
             }
-            Spacer(minLength: 0)
-            if model.section != .workspace {
-                WorkspaceLaunchMenu()
-            }
-            Button { openSettings() } label: { Label("Settings", systemImage: "gearshape") }
-                .buttonStyle(IconButtonStyle(size: 30))
-                .help("Settings (⌘,)")
         }
-        .font(.system(size: 14))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .overlay(alignment: .top) { Divider() }
+        .font(.system(size: fontSize, weight: .medium))
     }
 }
 
@@ -158,28 +139,33 @@ struct ToolPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            SectionTabs()
             switch model.section {
             case .workspace:
-                ProjectTree(mode: .agentSessions, searchFocused: searchFocused)
+                ProjectTree(searchFocused: searchFocused)
                 if model.state.settings.limits.enabled {
                     SidebarLimits()
                 }
-            case .tasks:
-                TasksPanelActions(searchFocused: searchFocused)
-                    .padding(12)
-                ProjectTree(mode: .tasks)
             case .projects:
-                ViewThatFits(in: .horizontal) {
-                    ProjectsPanelActions(compact: false)
-                    ProjectsPanelActions(compact: true)
+                SidebarContent {
+                    ViewThatFits(in: .horizontal) {
+                        ProjectsPanelActions(compact: false)
+                        ProjectsPanelActions(compact: true)
+                    }
+                } rows: {
+                    ProjectsList()
                 }
-                .lineLimit(1)
-                .padding(12)
-                ProjectsList()
+                .modifier(FolderDropModifier())
+            case .tasks:
+                SidebarContent {
+                    TasksPanelActions(searchFocused: searchFocused)
+                } rows: {
+                    TasksSidebar()
+                }
+                .modifier(FolderDropModifier())
             case .agents:
-                AgentsPanel()
+                AgentsPanel(searchFocused: searchFocused)
             }
-            SectionSwitcher()
         }
         .focusEffectDisabled()
     }
@@ -190,14 +176,13 @@ private struct ProjectsPanelActions: View {
     let compact: Bool
 
     var body: some View {
-        @Bindable var model = model
-        HStack(spacing: 2) {
+        SidebarActions {
             Button { ProjectPicker.present(model) } label: {
-                CompactableLabel(title: "Add Folder", systemImage: "folder.badge.plus", compact: compact).fixedSize()
+                CompactableLabel(title: "Add Folder", systemImage: "folder.badge.plus", compact: compact)
             }
-            .buttonStyle(OutlineButtonStyle())
+            .fixedSize()
             .help("Add a project (⇧⌘O), or drag a folder from Finder")
-            Spacer(minLength: 8)
+        } actions: {
             if let id = model.docsProjectID, let project = model.project(id) {
                 Button { model.showsProjectFiles.toggle() } label: {
                     Label("Files", systemImage: "list.bullet.indent")
@@ -208,15 +193,12 @@ private struct ProjectsPanelActions: View {
                 Button { model.openInEditor(projectID: project.id, root: project.url) } label: {
                     Label("Open Code", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
-                .buttonStyle(IconButtonStyle())
                 .help("Open the project in a code editor")
                 Button { NSWorkspace.shared.activateFileViewerSelecting([project.url]) } label: {
                     Label("Show in Finder", systemImage: "folder")
                 }
-                .buttonStyle(IconButtonStyle())
                 .help("Show the project folder in Finder")
                 Button { model.projectSettingsID = project.id } label: { Label("Project Settings", systemImage: "gearshape") }
-                    .buttonStyle(IconButtonStyle())
                     .help("Project settings")
             }
         }
@@ -229,30 +211,19 @@ private struct TasksPanelActions: View {
 
     var body: some View {
         @Bindable var model = model
-        HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search Tasks", text: $model.taskFilter.search)
-                    .textFieldStyle(.plain)
-                    .focused(searchFocused)
-                if !model.taskFilter.search.isEmpty {
-                    Button { model.taskFilter.search = "" } label: {
-                        Label("Clear", systemImage: "xmark.circle.fill").labelStyle(.iconOnly)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                }
+        SidebarActions {
+            Button { model.requestNewTask() } label: {
+                SidebarNewLabel(title: "New Task")
             }
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Islands.control))
+            .help("Create a new task (⌘N)")
+        } actions: {
             FilterMenu()
                 .menuStyle(.button)
-                .buttonStyle(IconButtonStyle(size: 28))
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .disabled(model.state.projects.isEmpty)
         }
+        .disabled(model.state.projects.isEmpty)
+        SidebarSearchField(placeholder: "Search Tasks", text: $model.taskFilter.search, focus: searchFocused)
     }
 }
 

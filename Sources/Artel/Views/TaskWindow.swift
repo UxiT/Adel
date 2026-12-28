@@ -22,8 +22,13 @@ struct TaskWindowScene: View {
             }
         }
         .frame(minWidth: 900, idealWidth: 1200, maxWidth: .infinity, minHeight: 600, idealHeight: 820, maxHeight: .infinity)
+        .overlay(alignment: .top) { Divider() }
+        .toolbarBackground(ArtelTheme.paneHeader, for: .windowToolbar)
+        .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
         .background(WindowReader { window in
-            if model.taskWindow !== window { model.taskWindow = window }
+            guard model.taskWindow !== window else { return }
+            model.taskWindow = window
+            if window.isKeyWindow { model.noteKeyWindow(window) }
         })
         .onAppear {
             DispatchQueue.main.async { model.taskWindow?.makeKeyAndOrderFront(nil) }
@@ -33,7 +38,7 @@ struct TaskWindowScene: View {
                 if let w = model.taskWindow, w.isVisible { w.makeKeyAndOrderFront(nil) }
             }
         }
-        .sheet(isPresented: Binding(get: { model.newTaskInTaskWindow && model.newTaskDraft != nil },
+        .adelSheet(isPresented: Binding(get: { model.newTaskInTaskWindow && model.newTaskDraft != nil },
                                     set: { if !$0 { model.newTaskDraft = nil } })) {
             if let draft = model.newTaskDraft { NewTaskSheet(draft: draft) }
         }
@@ -63,17 +68,17 @@ struct TaskWindow: View {
                 Divider()
                 TaskSidebar(task: task, project: project)
                     .frame(width: 290)
-                    .background(ArtelTheme.surfaceElevated)
+                    .background(ArtelTheme.sidebar)
             }
             .navigationTitle(task.taskID)
-            .navigationSubtitle(project.name)
-            .toolbar { TaskToolbar(task: task) }
+            .toolbar {
+                TaskWindowHeader(project: project, title: task.taskID) {
+                    TaskActions(task: task)
+                }
+            }
         } else {
-            ContentUnavailableView {
-                Label("Task Not Found", systemImage: "questionmark.folder")
-            } description: {
-                Text("The task folder was deleted or renamed.")
-            } actions: {
+            WindowEmptyState(title: "Task Not Found", symbol: "questionmark.folder",
+                             detail: "The task folder was deleted or renamed.") {
                 Button("Close Window") { dismissWindow(id: TaskWindowScene.id) }
             }
             .navigationTitle("Task")
@@ -81,50 +86,86 @@ struct TaskWindow: View {
     }
 }
 
-private struct TaskToolbar: ToolbarContent {
+struct TaskWindowHeader<Actions: View>: ToolbarContent {
+    let project: Project
+    let title: String
+    var subtitle: String?
+    @ViewBuilder let actions: Actions
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            HStack(spacing: 8) {
+                ProjectBadge(project: project, size: 16)
+                Text(project.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ArtelTheme.workspaceSecondary)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 240, alignment: .leading)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(ArtelTheme.workspaceMuted)
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(ArtelTheme.controlText)
+                    .layoutPriority(1)
+                if let subtitle { Text(subtitle).foregroundStyle(ArtelTheme.workspaceMuted) }
+            }
+            .lineLimit(1)
+            .fixedSize()
+        }
+        .sharedBackgroundVisibility(.hidden)
+        ToolbarSpacer(.flexible, placement: .primaryAction)
+        ToolbarItem(placement: .primaryAction) {
+            HStack(spacing: 8) { actions }
+                .buttonStyle(IconButtonStyle(size: WindowMetrics.controlHeight))
+        }
+        .sharedBackgroundVisibility(.hidden)
+    }
+}
+
+private struct TaskActions: View {
     @Environment(AppModel.self) private var model
     let task: ArtelTask
 
-    var body: some ToolbarContent {
-        let current = model.task(task.id) ?? task
-        let blocker = model.launchBlocker(for: current)
-        let session = model.activeSession(for: current)
-        ToolbarItemGroup(placement: .primaryAction) {
-            Menu {
-                Button("Show Task Folder") { NSWorkspace.shared.open(current.directory) }
-                Button("Open task.md") { NSWorkspace.shared.open(current.file) }
-                Divider()
-                Button("Copy Task ID") { copyToPasteboard(current.taskID) }
-                Button("Copy Task Folder Path") { copyToPasteboard(current.directory.path) }
-                if let branch = current.branch {
-                    Button("Copy Branch Name") { copyToPasteboard(branch) }
-                }
-            } label: {
-                Label("More", systemImage: "ellipsis")
+    var body: some View {
+        Menu {
+            Button("Show Task Folder") { NSWorkspace.shared.open(task.directory) }
+            Button("Open task.md") { NSWorkspace.shared.open(task.file) }
+            Divider()
+            Button("Copy Task ID") { copyToPasteboard(task.taskID) }
+            Button("Copy Task Folder Path") { copyToPasteboard(task.directory.path) }
+            if let branch = task.branch {
+                Button("Copy Branch Name") { copyToPasteboard(branch) }
             }
-            .menuIndicator(.hidden)
-            .help("More actions")
-            Button { model.openInEditor(projectID: current.projectID, root: model.codeRoot(for: current)) } label: {
-                Label("Code", systemImage: "chevron.left.forwardslash.chevron.right")
-            }
-            .help(current.worktree != nil ? "Open the task's worktree in the code editor" : "Open the project in the code editor")
+            Divider()
+            Button("Duplicate Task") { model.duplicateTask(task) }
+            Button("Delete Task…", role: .destructive) { model.requestDeleteTask(task, fromTaskWindow: true) }
+        } label: {
+            Label("More", systemImage: "ellipsis").labelStyle(.iconOnly)
         }
-        ToolbarSpacer(.fixed, placement: .primaryAction)
-        ToolbarItem(placement: .primaryAction) {
-            if let session {
-                Button { model.focus(session.id) } label: {
-                    Label("Go to Session", systemImage: model.status(session.id).activity.symbol)
-                        .labelStyle(.titleAndIcon)
-                }
-                .help("Go to session “\(session.name)” — \(model.status(session.id).activity.title)")
-            } else {
-                Button { model.requestLaunch(taskID: current.id, intoSession: nil) } label: {
-                    Label("Start Coding", systemImage: "play.fill").labelStyle(.titleAndIcon)
-                }
-                .buttonStyle(.glassProminent)
-                .disabled(blocker != nil)
-                .help(blocker ?? "Launch the agent in a new session (⌘R), or drag the task to the workspace.")
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .help("More actions")
+        Button { model.openInEditor(projectID: task.projectID, root: model.codeRoot(for: task)) } label: {
+            Label("Code", systemImage: "chevron.left.forwardslash.chevron.right").labelStyle(.iconOnly)
+        }
+        .help(task.worktree != nil ? "Open the task's worktree in the code editor" : "Open the project in the code editor")
+        if let session = model.activeSession(for: task) {
+            let activity = model.sessionActivitySnapshot(session.id).activity
+            Button { model.focus(session.id) } label: {
+                Label("Go to Session", systemImage: activity.symbol)
+                    .labelStyle(.titleAndIcon)
             }
+            .buttonStyle(WindowButtonStyle(prominent: true))
+            .help("Go to session “\(session.name)” — \(activity.title)")
+        } else {
+            let blocker = model.launchBlocker(for: task)
+            Button { model.requestLaunch(taskID: task.id, intoSession: nil) } label: {
+                Label("Start Coding", systemImage: "play.fill").labelStyle(.titleAndIcon)
+            }
+            .buttonStyle(WindowButtonStyle(prominent: true))
+            .disabled(blocker != nil)
+            .help(blocker ?? "Launch the agent in a new session (⌘R), or drag the task to the workspace.")
         }
     }
 }
@@ -137,100 +178,416 @@ func copyToPasteboard(_ text: String) {
 struct NewTaskSheet: View {
     @Environment(AppModel.self) private var model
     @State private var draft: TaskDraft
+    @State private var baselineDraft: TaskDraft?
+    @State private var didCreate = false
     @State private var confirmDiscard = false
     @State private var editingBody = true
-    @FocusState private var titleFocused: Bool
-    private let initial: TaskDraft
+    @State private var customModel = ""
+    @State private var permissionMode = "auto"
+    @State private var splitAxis: SplitAxis?
+    @State private var insertion: String?
+    @State private var stagedFiles: [URL] = []
+    @State private var dropTargeted = false
+    @AppStorage("launch.useWorktree") private var useWorktree = false
+    @FocusState private var focus: Field?
+    private let stagedRoot: URL
+    private let stagedDir: URL
+    private let customTag = LaunchPickers.customModel
+
+    private enum Field { case title, customModel }
 
     init(draft: TaskDraft) {
-        _draft = State(initialValue: draft)
-        initial = draft
+        let root: URL
+        let dir: URL
+        if let existing = draft.stagedAttachmentsDir {
+            root = existing.deletingLastPathComponent()
+            dir = existing
+        } else {
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("adel-draft-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            dir = root.appendingPathComponent("attachments", isDirectory: true)
+        }
+        var d = draft
+        d.stagedAttachmentsDir = dir
+        _draft = State(initialValue: d)
+        stagedRoot = root
+        stagedDir = dir
+    }
+
+    private var project: Project? { model.project(draft.projectID) }
+    private var agent: any CodingAgent { model.agent(forID: draft.agent, projectID: draft.projectID) }
+    private var isGit: Bool { project.map(model.isGitRepository) ?? false }
+    private var resolvedModel: String? {
+        draft.model == customTag ? customModel.trimmingCharacters(in: .whitespaces) : draft.model
+    }
+    private var canCreate: Bool {
+        draft.canCreate && project != nil
+            && (draft.model != customTag || !customModel.trimmingCharacters(in: .whitespaces).isEmpty)
+    }
+    private var canLaunch: Bool {
+        canCreate && model.tmux != nil && model.agentPath(for: draft.agent, projectID: draft.projectID) != nil
     }
 
     var body: some View {
-        let project = model.project(draft.projectID)
         VStack(alignment: .leading, spacing: 0) {
-            TextField("Task Title", text: $draft.title)
-                .font(.title2.weight(.semibold))
-                .textFieldStyle(.plain)
-                .focused($titleFocused)
-                .onSubmit(create)
-                .padding(.horizontal, 20)
-                .padding(.top, 18)
-                .padding(.bottom, 10)
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                MetaRow("Project") {
-                    Picker("Project", selection: Binding(get: { draft.projectID }, set: { id in
-                        guard let new = model.project(id) else { return }
-                        draft.switchProject(to: new, from: model.project(draft.projectID))
-                    })) {
-                        ForEach(model.state.projects) { p in
-                            Label { Text(p.name) } icon: { Image(nsImage: ProjectPalette.menuImage(for: p)) }
-                                .tag(p.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize()
-                }
-                TaskSettingsFields(model_: $draft.model, agentID: $draft.agent, projectID: draft.projectID)
-            }
-            .controlSize(.small)
-            .padding(.horizontal, 20)
-            .padding(.bottom, 12)
+            header
             Divider()
-            HStack(spacing: 10) {
-                Text("The task text is the prompt for the agent").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button { editingBody.toggle() } label: {
-                    Label(editingBody ? "Preview" : "Edit", systemImage: editingBody ? "eye" : "pencil")
+            VStack(alignment: .leading, spacing: 10) {
+                titleField
+                composer
+                if !stagedFiles.isEmpty {
+                    stagedStrip
                 }
-                .help(editingBody ? "Show the rendered text" : "Edit the source text")
+                actions.padding(.top, 4)
             }
-            .controlSize(.small)
-            .padding(.horizontal, 20)
-            .padding(.vertical, 6)
-            MarkdownPane(text: $draft.body, editing: editingBody,
-                         source: MarkdownPreviewSource(root: model.project(draft.projectID)?.url, documentID: "new-task",
-                                                       emptyText: "No text", openLink: { link in
-                                                           if let url = URL(string: link), url.scheme != nil { NSWorkspace.shared.open(url) }
-                                                       }))
-                .frame(maxHeight: .infinity)
-            Divider()
-            HStack(spacing: 10) {
-                Text("Files, attachments and history become available after the task is created.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("Cancel", action: cancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Create", action: create)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .buttonStyle(.glassProminent)
-                    .disabled(!draft.canCreate || project == nil)
-                    .help(draft.canCreate ? "Create the task (⌘⏎)" : "Enter a title")
-            }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.horizontal, WindowMetrics.sheetInset)
+            .padding(.top, 12)
+            .padding(.bottom, 16)
         }
-        .frame(minWidth: 640, idealWidth: 760, maxWidth: .infinity, minHeight: 460, idealHeight: 600, maxHeight: .infinity)
+        .font(.system(size: 13))
+        .frame(minWidth: 640, idealWidth: 720, maxWidth: .infinity, minHeight: 420, idealHeight: 540, maxHeight: .infinity)
+        .background(ArtelTheme.paneHeader)
         .presentationSizing(.fitted)
         .interactiveDismissDisabled()
         .modifier(TaskFlowSheets(host: .newTask))
-        .onAppear { titleFocused = true }
+        .onAppear {
+            applyAgentDefaults(preserveModel: true)
+            baselineDraft = draft
+            refreshStagedFiles()
+        }
+        .task(id: draft.projectID) {
+            model.ensureProjectFilesLoaded(for: draft.projectID)
+        }
+        .onChange(of: draft.agent) { _, _ in
+            guard baselineDraft != nil else { return }
+            applyAgentDefaults(preserveModel: false)
+        }
+        .onChange(of: draft.model) { _, value in
+            if value == customTag { focus = .customModel }
+        }
+        .onDisappear {
+            if !didCreate { cleanupStagedDir() }
+        }
         .confirmationDialog("Discard the new task?", isPresented: $confirmDiscard) {
-            Button("Discard Task", role: .destructive) { model.newTaskDraft = nil }
+            Button("Discard Task", role: .destructive) {
+                model.pendingAgentTrust = nil
+                cleanupStagedDir()
+                model.newTaskDraft = nil
+            }
             Button("Keep Editing", role: .cancel) {}
         } message: {
-            Text("The title, text and settings won't be saved.")
+            Text("The prompt, title, and attached files won't be saved.")
         }
     }
 
-    private func create() {
-        guard draft.canCreate else { return }
-        model.createTask(draft)
+    private var header: some View {
+        HStack(spacing: 10) {
+            Text("New Task").font(WindowMetrics.heading)
+            WindowPicker(title: "Project", selection: Binding(get: { draft.projectID }, set: { id in
+                guard let new = model.project(id) else { return }
+                draft.switchProject(to: new, from: model.project(draft.projectID))
+                if !model.enabledAgents(for: new.id).contains(where: { $0.agentID == draft.agent }) {
+                    draft.agent = model.suggestedAgentID
+                }
+                applyAgentDefaults(preserveModel: true)
+            }), options: model.state.projects.map { .init(value: $0.id, title: $0.name, project: $0) }, inline: true)
+            Spacer(minLength: 0)
+            Button {
+                if draft.trimmedBody.isEmpty {
+                    draft.body = ArtelTask.structuredBodyTemplate
+                } else {
+                    insertion = "\n\n" + ArtelTask.structuredBodyTemplate
+                }
+                editingBody = true
+            } label: {
+                Label("Template", systemImage: "list.bullet.rectangle")
+            }
+            .buttonStyle(WindowButtonStyle())
+            .fixedSize()
+            .help("Insert the structured prompt sections")
+            Button { editingBody.toggle() } label: {
+                Label(editingBody ? "Preview" : "Edit", systemImage: editingBody ? "eye" : "pencil")
+            }
+            .buttonStyle(WindowButtonStyle())
+            .fixedSize()
+            .help(editingBody ? "Show the rendered prompt" : "Edit the prompt")
+        }
+        .sheetHeader()
+    }
+
+    private var titleField: some View {
+        TextField("Title (optional — derived from first prompt line)", text: $draft.title)
+            .font(WindowMetrics.documentTitle)
+            .textFieldStyle(.plain)
+            .focused($focus, equals: .title)
+            .onSubmit { focus = nil }
+            .padding(.horizontal, 2)
+    }
+
+    private var composer: some View {
+        let previewRoot = stagedFiles.isEmpty ? project?.url : stagedRoot
+        let previewFallback = stagedFiles.isEmpty ? nil : project?.url
+        return VStack(spacing: 4) {
+            ZStack(alignment: .topLeading) {
+                MarkdownPane(
+                    text: $draft.body,
+                    editing: editingBody,
+                    source: MarkdownPreviewSource(
+                        root: previewRoot,
+                        fallbackRoot: previewFallback,
+                        baseDir: "",
+                        documentID: "new-task",
+                        linkReferences: true,
+                        emptyText: "No prompt text yet",
+                        openLink: { openPreviewLink($0) }),
+                    insertion: $insertion,
+                    referencesForDrop: { urls in stageReferences(urls) },
+                    pasteImage: { data in stageImage(data) },
+                    fileCompletion: model.projectFilePaths(for: draft.projectID),
+                    onExit: cancel,
+                    onSubmit: {
+                        if canLaunch { createAndLaunch() }
+                    })
+                    .frame(minHeight: 160, maxHeight: .infinity)
+                    .padding(.horizontal, 4)
+                    .padding(.top, 6)
+                if editingBody && draft.body.isEmpty {
+                    Text("Write the prompt for the agent… Type @ for project files, paste screenshots (⌘V), or drop files here.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(ArtelTheme.workspaceMuted)
+                        .padding(.leading, 15)
+                        .padding(.top, 12)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            Divider()
+            HStack(spacing: 8) {
+                LaunchPickers(projectID: draft.projectID, agentID: $draft.agent, modelID: $draft.model,
+                              permissionMode: $permissionMode)
+                Spacer(minLength: 4)
+                Button(action: insertProjectFile) {
+                    Label("Project File", systemImage: "at").labelStyle(.iconOnly)
+                }
+                .buttonStyle(IconButtonStyle(size: 26))
+                .help("Insert an @path reference to a project file")
+                Button(action: attachFile) {
+                    Label("Attach File", systemImage: "paperclip").labelStyle(.iconOnly)
+                }
+                .buttonStyle(IconButtonStyle(size: 26))
+                .help("Attach a file or screenshot to this task")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            if draft.model == customTag {
+                TextField("Model ID", text: $customModel)
+                    .textFieldStyle(WindowFieldStyle(focused: focus == .customModel))
+                    .focused($focus, equals: .customModel)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 6)
+            }
+        }
+        .background(ArtelTheme.surface)
+        .windowBorder(dropTargeted ? ArtelTheme.accent : ArtelTheme.hairlineStrong)
+        .dropDestination(for: URL.self) { urls, _ in
+            let refs = stageReferences(urls)
+            guard !refs.isEmpty else { return false }
+            insertion = (draft.body.isEmpty || draft.body.hasSuffix("\n") ? "" : "\n") + refs.joined(separator: "\n")
+            return true
+        } isTargeted: { dropTargeted = $0 }
+    }
+
+    private var stagedStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(stagedFiles, id: \.self) { url in
+                    HStack(spacing: 5) {
+                        Image(systemName: "paperclip").font(.caption).foregroundStyle(.secondary)
+                        Text(url.lastPathComponent).font(.caption).lineLimit(1).truncationMode(.middle)
+                        Button {
+                            let name = url.lastPathComponent
+                            try? FileManager.default.removeItem(at: url)
+                            draft.body = TaskStore.removeAttachmentLinks(named: name, in: draft.body)
+                            refreshStagedFiles()
+                        } label: {
+                            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help("Remove attachment")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(ArtelTheme.surface)
+                    .hairlineBorder()
+                }
+            }
+        }
+    }
+
+    private var actions: some View {
+        let network = model.state.settings.network
+        let needsNetwork = network.mode(for: agent.agentID, base: agent.baseAgentID) == .undecided
+        return HStack(spacing: 10) {
+            if isGit {
+                Toggle("Git worktree", isOn: $useWorktree)
+                    .controlSize(.small)
+                    .font(.system(size: 12))
+                    .foregroundStyle(ArtelTheme.workspaceSecondary)
+                    .help("Run the agent on a separate git branch and worktree")
+            }
+            if model.layout(ofTab: model.selectedTabID) != nil {
+                WindowPicker(title: "Split", selection: $splitAxis, options: [
+                    .init(value: nil, title: "Auto split"),
+                    .init(value: .horizontal, title: "Split right"),
+                    .init(value: .vertical, title: "Split below")
+                ], icon: splitAxis == .vertical ? "rectangle.split.1x2" : "rectangle.split.2x1")
+            }
+            Spacer(minLength: 0)
+            Button("Cancel", action: cancel)
+                .keyboardShortcut(.cancelAction)
+            Button(action: addToQueue) {
+                HStack(spacing: 6) {
+                    Text("Add to Queue")
+                    Text("⇧⌘↩").font(.system(size: 11)).opacity(0.65).accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(WindowButtonStyle())
+            .keyboardShortcut(.return, modifiers: [.command, .shift])
+            .disabled(!canCreate)
+            .help("Save to the New column without launching yet (⇧⌘↩)")
+            Button(action: createAndLaunch) {
+                HStack(spacing: 8) {
+                    Text(needsNetwork ? "Set Up Network…" : "Create & Launch").fontWeight(.semibold)
+                    Text("⌘↩").font(.system(size: 11, weight: .medium)).opacity(0.7).accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(WindowButtonStyle(prominent: true))
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!canLaunch)
+            .help(canLaunch ? "Create the task and start the agent immediately (⌘↩)" : "Enter a title or prompt")
+        }
+    }
+
+    private func applyAgentDefaults(preserveModel: Bool) {
+        permissionMode = agent.permissionMode(for: agent.defaultPermissionMode ?? project?.permissionMode ?? "auto")
+        let preset = (preserveModel ? draft.model : nil)
+            ?? project?.defaultModel(for: draft.agent)
+            ?? model.defaultModel(for: draft.agent, projectID: draft.projectID)
+        if let preset, preset != customTag, !agent.models.contains(where: { $0.id == preset }) {
+            draft.model = customTag
+            customModel = preset
+        } else if preset != customTag {
+            draft.model = preset
+            customModel = ""
+        }
+    }
+
+    private func stageReferences(_ urls: [URL]) -> [String] {
+        guard let project else { return [] }
+        let refs = urls.compactMap { url -> String? in
+            url.isFileURL ? try? TaskStore.reference(for: url, project: project, attachmentsDir: stagedDir) : url.absoluteString
+        }
+        refreshStagedFiles()
+        return refs
+    }
+
+    private func stageImage(_ data: Data) -> String? {
+        guard let ref = try? TaskStore.attachImage(data, into: stagedDir) else { return nil }
+        refreshStagedFiles()
+        return ref
+    }
+
+    private func insertProjectFile() {
+        guard let project else { return }
+        let panel = NSOpenPanel()
+        panel.directoryURL = project.url
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Insert"
+        guard panel.runModal() == .OK else { return }
+        let refs = stageReferences(panel.urls)
+        if !refs.isEmpty { insertion = refs.joined(separator: " ") }
+    }
+
+    private func attachFile() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Attach"
+        guard panel.runModal() == .OK else { return }
+        let refs = panel.urls.compactMap { try? TaskStore.attach($0, into: stagedDir) }
+        refreshStagedFiles()
+        if !refs.isEmpty {
+            insertion = (draft.body.isEmpty || draft.body.hasSuffix("\n") ? "" : "\n") + refs.joined(separator: "\n")
+        }
+    }
+
+    private func refreshStagedFiles() {
+        let fm = FileManager.default
+        stagedFiles = ((try? fm.contentsOfDirectory(at: stagedDir, includingPropertiesForKeys: nil,
+                                                    options: [.skipsHiddenFiles])) ?? [])
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func cleanupStagedDir() {
+        try? FileManager.default.removeItem(at: stagedRoot)
+    }
+
+    private func preparedDraft() -> TaskDraft {
+        var prepared = draft
+        prepared.model = resolvedModel
+        prepared.stagedAttachmentsDir = stagedFiles.isEmpty ? nil : stagedDir
+        return prepared
+    }
+
+    private func openPreviewLink(_ link: String) {
+        if let url = URL(string: link), let docPath = MarkdownPreview.docPath(url) {
+            openDraftPath(docPath)
+        } else if let url = URL(string: link), let scheme = url.scheme, scheme != ArtelResourceHandler.scheme {
+            NSWorkspace.shared.open(url)
+        } else {
+            let path = link.split(separator: "#").first.map(String.init) ?? link
+            openDraftPath(path.removingPercentEncoding ?? path)
+        }
+    }
+
+    private func openDraftPath(_ path: String) {
+        let stagedCandidate = stagedRoot.appendingPathComponent(path)
+        if FileManager.default.fileExists(atPath: stagedCandidate.path) {
+            NSWorkspace.shared.open(stagedCandidate)
+            return
+        }
+        guard let project else { return }
+        let projectCandidate = project.url.appendingPathComponent(path)
+        guard FileManager.default.fileExists(atPath: projectCandidate.path) else { return }
+        model.openInEditor(projectID: project.id, root: project.url, files: [projectCandidate])
+    }
+
+    private func addToQueue() {
+        guard canCreate else { return }
+        model.pendingAgentTrust = nil
+        if model.createTask(preparedDraft(), openWindow: false) != nil {
+            didCreate = true
+        }
+    }
+
+    private func createAndLaunch() {
+        guard canLaunch else { return }
+        if model.createAndLaunch(preparedDraft(), model: resolvedModel, permissionMode: permissionMode,
+                                 useWorktree: isGit && useWorktree, placement: PanePlacement(axis: splitAxis)) != nil {
+            didCreate = true
+        }
     }
 
     private func cancel() {
-        if draft != initial { confirmDiscard = true } else { model.newTaskDraft = nil }
+        let base = baselineDraft ?? draft
+        if draft != base || !stagedFiles.isEmpty {
+            confirmDiscard = true
+        } else {
+            model.pendingAgentTrust = nil
+            cleanupStagedDir()
+            model.newTaskDraft = nil
+        }
     }
 }
 
@@ -247,7 +604,10 @@ extension AppModel {
     func openTask(_ id: String) {
         selectedTaskID = id
         openedNoTaskID = nil
-        if openedTaskID != id { openedHistoryModified = nil }
+        if openedTaskID != id {
+            openedHistoryModified = nil
+            openedLogsSignature = ""
+        }
         openedTaskID = id
         taskWindowRequest += 1
     }
@@ -261,7 +621,8 @@ private struct TaskOverviewPane: View {
     @State private var titleDraft = ""
     @State private var titleDraftTaskID: String?
     @State private var titleDebounceTask: Task<Void, Never>?
-    @FocusState private var titleFocused: Bool
+    private enum Focus { case overview, title }
+    @FocusState private var focus: Focus?
 
     private var key: DocumentKey { .task(task.id) }
 
@@ -281,60 +642,78 @@ private struct TaskOverviewPane: View {
         let current = model.task(task.id) ?? task
         let editing = model.isEditing(key)
         VStack(alignment: .leading, spacing: 0) {
-            TaskByline(task: current, project: project)
-                .padding(.top, 18)
             TextField("Title", text: titleBinding, axis: .vertical)
-                .font(.system(size: 26, weight: .regular))
+                .font(WindowMetrics.documentTitle)
+                .foregroundStyle(ArtelTheme.controlText)
                 .textFieldStyle(.plain)
                 .lineLimit(1...3)
-                .focused($titleFocused)
-                .onSubmit { flushPendingTitleCommit() }
-                .padding(.top, 8)
-            HStack(spacing: 10) {
-                Text("Prompt for the agent").font(.caption).foregroundStyle(ArtelTheme.muted)
+                .focused($focus, equals: .title)
+                .onSubmit { focus = .overview }
+                .padding(.top, 20)
+            HStack(spacing: 8) {
+                Text("Prompt for the agent")
+                    .font(WindowMetrics.label)
+                    .foregroundStyle(ArtelTheme.workspaceSecondary)
                 if model.isDirty(key) { UnsavedDot() }
-                Spacer()
+                Spacer(minLength: 0)
                 if editing {
-                    Group {
-                        Button { insertProjectFile() } label: { Label("Project File", systemImage: "at") }
-                            .help("Insert an @path reference to a project file")
-                        Button { attachFile() } label: { Label("Attach", systemImage: "paperclip") }
-                            .help("Copy a file or screenshot into the task and insert a reference")
+                    ViewThatFits(in: .horizontal) {
+                        attachmentButtons.fixedSize()
+                        attachmentButtons.labelStyle(.iconOnly)
                     }
-                    .buttonStyle(.borderless)
                 }
                 MarkdownEditButton(editing: editing, dirty: model.isDirty(key),
                                    edit: { model.beginEditing(key, saved: current.body) },
                                    done: { model.finishEditing(key) },
                                    save: { model.saveDraft(key) },
                                    discard: { model.discardDraft(key) })
+                    .fixedSize()
             }
             .controlSize(.small)
-            .padding(.top, 12)
+            .padding(.top, 16)
             MarkdownPane(text: Binding(get: { model.draftText(key) ?? current.body },
                                        set: { model.updateDraft(key, text: $0) }),
                          editing: editing,
                          source: MarkdownPreviewSource(root: project.url, baseDir: taskFolder(current), documentID: task.id,
                                                        linkReferences: true,
-                                                       emptyText: "The task has no text. Click Edit (⌘E)",
+                                                       emptyText: "The task has no prompt text yet. Click Edit (⌘E)",
                                                        openLink: { open($0, current) }),
                          insertion: $insertion,
                          referencesForDrop: { urls in references(urls, current) },
+                         pasteImage: { data in pasteImage(data, current) },
+                         fileCompletion: model.projectFilePaths(for: project.id),
                          onExit: { model.finishEditing(key) })
-                .padding(.horizontal, editing ? -5 : -28)
-                .padding(.top, editing ? 6 : -10)
+                .padding(.vertical, editing ? 3 : 0)
+                .background {
+                    if editing { ArtelTheme.surface.windowBorder(radius: 7) }
+                }
+                .padding(.horizontal, editing ? 0 : -TaskPageMetrics.gutter)
+                .padding(.top, editing ? 8 : -6)
                 .frame(minHeight: 80, maxHeight: .infinity)
             TaskFilesSection(task: current, project: project) { refs in
-                if !model.isEditing(key) { model.beginEditing(key, saved: current.body) }
-                insertion = "\n" + refs.joined(separator: "\n")
+                if model.isEditing(key) {
+                    insertion = "\n" + refs.joined(separator: "\n")
+                } else {
+                    var updated = model.task(current.id) ?? current
+                    let separator = updated.body.isEmpty || updated.body.hasSuffix("\n") ? "" : "\n"
+                    updated.body += separator + refs.joined(separator: "\n") + "\n"
+                    model.updateTask(updated, debounce: false)
+                }
             }
             .padding(.top, 8)
             .padding(.bottom, 16)
         }
         .padding(.horizontal, TaskPageMetrics.gutter)
+        .focusable()
+        .focusEffectDisabled()
+        .focused($focus, equals: .overview)
+        .defaultFocus($focus, .overview)
         .onAppear {
             titleDraftTaskID = task.id
             titleDraft = current.title
+        }
+        .task(id: project.id) {
+            model.ensureProjectFilesLoaded(for: project.id)
         }
         .onChange(of: task.id) { oldID, newID in
             if titleDebounceTask != nil, titleDraftTaskID == oldID {
@@ -344,6 +723,7 @@ private struct TaskOverviewPane: View {
                 titleDebounceTask = nil
             }
             insertion = nil
+            focus = .overview
             titleDraftTaskID = newID
             titleDraft = (model.task(newID) ?? task).title
         }
@@ -352,8 +732,8 @@ private struct TaskOverviewPane: View {
                 titleDraft = externalTitle
             }
         }
-        .onChange(of: titleFocused) { _, focused in
-            if !focused { flushPendingTitleCommit() }
+        .onChange(of: focus) { oldFocus, _ in
+            if oldFocus == .title { flushPendingTitleCommit() }
         }
         .onDisappear {
             flushPendingTitleCommit(immediate: true)
@@ -389,9 +769,17 @@ private struct TaskOverviewPane: View {
     }
 
     private func references(_ urls: [URL], _ task: ArtelTask) -> [String] {
-        urls.compactMap { url in
+        let refs = urls.compactMap { url in
             url.isFileURL ? try? TaskStore.reference(for: url, project: project, task: task) : url.absoluteString
         }
+        if !refs.isEmpty { model.attachmentsVersion += 1 }
+        return refs
+    }
+
+    private func pasteImage(_ data: Data, _ task: ArtelTask) -> String? {
+        guard let ref = try? TaskStore.attachImage(data, to: task) else { return nil }
+        model.attachmentsVersion += 1
+        return ref
     }
 
     private func open(_ link: String, _ task: ArtelTask) {
@@ -402,6 +790,15 @@ private struct TaskOverviewPane: View {
         } else {
             let path = link.split(separator: "#").first.map(String.init) ?? link
             model.openTaskFile(path.removingPercentEncoding ?? path, task: task)
+        }
+    }
+
+    private var attachmentButtons: some View {
+        HStack(spacing: 8) {
+            Button(action: insertProjectFile) { Label("Project File", systemImage: "at") }
+                .help("Insert an @path reference to a project file")
+            Button(action: attachFile) { Label("Attach", systemImage: "paperclip") }
+                .help("Copy a file or screenshot into the task and insert a reference")
         }
     }
 
@@ -420,30 +817,10 @@ private struct TaskOverviewPane: View {
         panel.allowsMultipleSelection = true
         panel.prompt = "Attach"
         guard panel.runModal() == .OK else { return }
-        insertion = "\n" + panel.urls.compactMap { try? TaskStore.attach($0, to: task) }.joined(separator: "\n")
+        let refs = panel.urls.compactMap { try? TaskStore.attach($0, to: task) }
+        guard !refs.isEmpty else { return }
+        insertion = "\n" + refs.joined(separator: "\n")
         model.attachmentsVersion += 1
-    }
-}
-
-private struct TaskByline: View {
-    let task: ArtelTask
-    let project: Project
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Text("Created \(TaskPageMetrics.shortDateTime(task.created)) in")
-                .help(task.created.formatted(date: .complete, time: .shortened))
-            ProjectBadge(project: project, size: 13)
-            Text(project.name).foregroundStyle(.tint)
-            if task.updated.timeIntervalSince(task.created) > 60 {
-                Text("·")
-                Text("modified \(task.updated, format: .relative(presentation: .named))")
-                    .help(task.updated.formatted(date: .complete, time: .shortened))
-            }
-        }
-        .font(.callout)
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
     }
 }
 
@@ -548,8 +925,30 @@ private struct TaskFilesSection: View {
                                 },
                                 onDelete: chip.isProjectFile ? nil : {
                                     guard let url = chip.url else { return }
-                                    try? FileManager.default.removeItem(at: url)
-                                    localReload += 1
+                                    let filename = url.lastPathComponent
+                                    let taskID = task.id
+                                    Task.detached(priority: .userInitiated) {
+                                        let removed = Result { try FileManager.default.removeItem(at: url) }
+                                        await MainActor.run {
+                                            if case .failure(let error) = removed {
+                                                model.errorMessage = "Couldn't delete \(filename): \(error.localizedDescription)"
+                                                return
+                                            }
+                                            let key = DocumentKey.task(taskID)
+                                            if let draft = model.draftText(key) {
+                                                let cleaned = TaskStore.removeAttachmentLinks(named: filename, in: draft)
+                                                if cleaned != draft { model.updateDraft(key, text: cleaned) }
+                                            } else if var current = model.task(taskID) {
+                                                let cleaned = TaskStore.removeAttachmentLinks(named: filename, in: current.body)
+                                                if cleaned != current.body {
+                                                    current.body = cleaned
+                                                    model.updateTask(current, debounce: false)
+                                                }
+                                            }
+                                            model.attachmentsVersion += 1
+                                            localReload += 1
+                                        }
+                                    }
                                 }
                             )
                         }
@@ -570,10 +969,10 @@ private struct TaskFilesSection: View {
                 .padding(.horizontal, 12)
                 .frame(height: 36)
                 .contentShape(Rectangle())
-                .background(RoundedRectangle(cornerRadius: 6).fill(targeted ? Color.accentColor.opacity(0.08)
-                                                                   : hovering ? Color.primary.opacity(0.04) : .clear))
-                .overlay(RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(targeted ? Color.accentColor : Color.secondary.opacity(0.45),
+                .background(targeted ? ArtelTheme.accent.opacity(0.08) : hovering ? ArtelTheme.hover : .clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(targeted ? ArtelTheme.accent : ArtelTheme.hairlineStrong,
                                   style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             }
             .buttonStyle(.plain)
@@ -689,14 +1088,14 @@ private struct FileChip: View {
                 if let icon {
                     Image(nsImage: icon).resizable().frame(width: 16, height: 16)
                 } else {
-                    Image(systemName: "questionmark.square.dashed").foregroundStyle(.red)
+                    Image(systemName: "questionmark.square.dashed").foregroundStyle(ArtelTheme.crimson)
                 }
                 Text(name).lineLimit(1).truncationMode(.middle)
             }
             .font(.callout)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.12)))
+            .background(ArtelTheme.selection)
         }
         .buttonStyle(.plain)
         .frame(maxWidth: 280)
@@ -729,18 +1128,63 @@ struct TaskFlowSheets: ViewModifier {
             return host == (model.flowHostIsTask ? .task : .main)
         }()
         content
-            .sheet(item: gate(\.taskLaunch, active)) { TaskLaunchSheet(request: $0) }
-            .sheet(item: gate(\.doneRequest, active)) { DoneSheet(request: $0) }
-            .sheet(item: gate(\.editorRequest, active)) { EditorChoiceSheet(request: $0) }
+            .adelSheet(item: gate(\.taskLaunch, active)) { TaskLaunchSheet(request: $0) }
+            .adelSheet(item: gate(\.doneRequest, active)) { DoneSheet(request: $0) }
+            .adelSheet(item: gate(\.editorRequest, active)) { EditorChoiceSheet(request: $0) }
+            .adelSheet(item: gate(\.pendingAgentTrust, active)) { AgentTrustSheet(request: $0) }
             .alert("Adel", isPresented: Binding(get: { active && model.errorMessage != nil },
                                                 set: { if !$0 { model.errorMessage = nil } })) {
                 Button("OK") { model.errorMessage = nil }
             } message: {
                 Text(model.errorMessage ?? "")
             }
+            .confirmationDialog(
+                model.taskToDelete.map { "Delete \($0.taskID)?" } ?? "Delete Task?",
+                isPresented: Binding(get: { active && model.taskToDelete != nil },
+                                     set: { if !$0 { model.taskToDelete = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("Move to Trash", role: .destructive) {
+                    if let task = model.taskToDelete { model.deleteTask(task) }
+                    model.taskToDelete = nil
+                }
+            } message: {
+                if let task = model.taskToDelete {
+                    let hasSessions = !model.sessions(for: task).isEmpty
+                    let hasWorktree = task.worktree != nil
+                    Text(
+                        "“\(task.title)” will be moved to the Trash."
+                            + (hasSessions ? " Its running sessions will be stopped." : "")
+                            + (hasWorktree ? " Its git worktree will be removed." : "")
+                    )
+                }
+            }
+            .confirmationDialog(
+                clearDoneTitle,
+                isPresented: Binding(get: { active && model.confirmClearDone },
+                                     set: {
+                                         if !$0 {
+                                             model.confirmClearDone = false
+                                             model.clearDoneCandidateIDs = []
+                                         }
+                                     }),
+                titleVisibility: .visible
+            ) {
+                Button("Move to Trash", role: .destructive) {
+                    model.clearDoneTasks()
+                    model.confirmClearDone = false
+                }
+            } message: {
+                Text("Done tasks without active sessions or git worktrees will be moved to the Trash.")
+            }
             .onChange(of: model.hasFlowDialog) { _, open in
                 if !open { model.syncFlowHost() }
             }
+    }
+
+    private var clearDoneTitle: String {
+        let count = model.clearDoneCandidateIDs.count
+        return count == 1 ? "Move 1 done task to Trash?" : "Move \(count) done tasks to Trash?"
     }
 
     private func gate<T>(_ keyPath: ReferenceWritableKeyPath<AppModel, T?>, _ active: Bool) -> Binding<T?> {

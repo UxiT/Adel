@@ -3,17 +3,15 @@ import AppKit
 import SwiftUI
 
 struct ProjectTree: View {
-    enum Mode { case agentSessions, tasks }
-
     static let showTasksKey = "agentSessions.showTasks"
     static let showArchivesKey = "agentSessions.showArchives"
     static let collapsedKey = "sidebar.collapsedProjects"
     static let collapsedGroupsKey = "agentSessions.collapsedGroups"
     static let visibleRows = 5
+    private static let levelIndent: CGFloat = 20
 
     @Environment(AppModel.self) private var model
-    var mode: Mode
-    var searchFocused: FocusState<Bool>.Binding?
+    let searchFocused: FocusState<Bool>.Binding
     @State private var search = ""
     @AppStorage(showTasksKey) private var showTasks = true
     @AppStorage(showArchivesKey) private var showArchives = true
@@ -30,12 +28,12 @@ struct ProjectTree: View {
     private struct ProjectSection: Identifiable {
         let project: Project
         let isCollapsed: Bool
-        let counts: [Int]
-        let sessionCount: Int
-        let summaryText: String
+        let sessions: Int
+        let archives: Int
+        let tasks: Int
         let groups: [TreeGroup]
         var id: UUID { project.id }
-        var isEmpty: Bool { counts.allSatisfy { $0 == 0 } }
+        var isEmpty: Bool { sessions == 0 && archives == 0 && tasks == 0 }
     }
 
     private struct TreeIndex {
@@ -49,16 +47,7 @@ struct ProjectTree: View {
         var projectsByID: [UUID: Project] = [:]
     }
 
-    private var searching: Bool {
-        switch mode {
-        case .agentSessions: !search.trimmingCharacters(in: .whitespaces).isEmpty
-        case .tasks: !model.taskFilter.isDefault
-        }
-    }
-
-    private func groupKey(_ project: Project, _ name: String) -> String {
-        mode == .tasks ? "tasks:\(project.id)/\(name)" : "\(project.id)/\(name)"
-    }
+    private var searching: Bool { search.contains { !$0.isWhitespace } }
 
     private func buildIndex(searchActive: Bool) -> TreeIndex {
         var index = TreeIndex()
@@ -75,135 +64,70 @@ struct ProjectTree: View {
             index.tasksByProject[t.projectID, default: []].append(t)
             if index.taskByKey[t.id] == nil { index.taskByKey[t.id] = t }
         }
-        if mode == .tasks || showArchives {
-            let filter = mode == .tasks ? model.sidebarFilter : nil
-            let query = filter?.search.trimmingCharacters(in: .whitespaces) ?? ""
+        if showArchives {
             for archive in model.noTasks {
-                if let filter, !filter.projects.isEmpty && !filter.projects.contains(archive.projectID) { continue }
                 if archive.sessions.contains(where: { index.liveNoTaskIDs.contains($0) }) { continue }
-                if !query.isEmpty,
-                   !archive.title.localizedCaseInsensitiveContains(query),
-                   !archive.body.localizedCaseInsensitiveContains(query) {
-                    continue
-                }
                 index.noTasksByProject[archive.projectID, default: []].append(archive)
             }
         }
-        if searchActive && mode == .agentSessions {
+        if searchActive {
             for tab in model.state.tabs { index.tabsByID[tab.id] = tab }
             for project in model.state.projects { index.projectsByID[project.id] = project }
         }
         return index
     }
 
-    private func topGroup(index: TreeIndex) -> TreeGroup? {
-        guard mode == .tasks else { return nil }
-        let waiting = model.attentionSessions.map { record in
-            let task = record.taskID.flatMap { index.taskByKey["\(record.projectID.uuidString)/\($0)"] }
-            return TreeItem.session(record, task)
-        }
-        return TreeGroup(key: "tasks:waiting", title: "Waiting for You", items: waiting)
-    }
-
     private func sections(index: TreeIndex, searchTerms: [String]) -> [ProjectSection] {
         let collapsedProjects = model.collapsedProjectIDs
-        switch mode {
-        case .agentSessions:
-            let forceExpand = !searchTerms.isEmpty
-            let firstTabID = model.state.tabs.first?.id
-            return model.state.projects.map { project in
-                let isCollapsed = !forceExpand && collapsedProjects.contains(project.id)
-                let projectSessions = index.sessionsByProject[project.id] ?? []
-                let projectArchives = showArchives ? (index.noTasksByProject[project.id] ?? []) : []
-                let projectTasks = showTasks ? (index.tasksByProject[project.id] ?? []) : []
+        let forceExpand = !searchTerms.isEmpty
+        let firstTabID = model.state.tabs.first?.id
+        return model.state.projects.map { project in
+            let isCollapsed = !forceExpand && collapsedProjects.contains(project.id)
+            let projectSessions = index.sessionsByProject[project.id] ?? []
+            let projectArchives = showArchives ? (index.noTasksByProject[project.id] ?? []) : []
+            let projectTasks = showTasks ? (index.tasksByProject[project.id] ?? []) : []
 
-                if isCollapsed {
-                    let openTaskCount = showTasks
-                        ? projectTasks.reduce(0) { $0 + (!$1.status.isClosed && index.activeByTask[$1.id] == nil ? 1 : 0) }
-                        : 0
-                    return ProjectSection(
-                        project: project,
-                        isCollapsed: true,
-                        counts: [projectSessions.count, projectArchives.count, openTaskCount],
-                        sessionCount: projectSessions.count,
-                        summaryText: "",
-                        groups: []
-                    )
-                }
-
-                let live = projectSessions
-                    .sorted { model.sessionActivitySnapshot($0.id).since > model.sessionActivitySnapshot($1.id).since }
-                    .map { record in
-                        let task = record.taskID.flatMap { index.taskByKey["\(record.projectID.uuidString)/\($0)"] }
-                        return TreeItem.session(record, task)
-                    }
-                let sessionItems = filtered(live, terms: searchTerms, index: index, firstTabID: firstTabID)
-                let archiveItems = showArchives
-                    ? filtered(projectArchives.sorted { $0.updated > $1.updated }.map(TreeItem.archive),
-                               terms: searchTerms, index: index, firstTabID: firstTabID)
-                    : []
-                let taskItems = showTasks
-                    ? filtered(projectTasks
-                        .filter { !$0.status.isClosed && index.activeByTask[$0.id] == nil }
-                        .sorted { $0.updated > $1.updated }
-                        .map(TreeItem.task),
-                               terms: searchTerms, index: index, firstTabID: firstTabID)
-                    : []
-                let groups = [
-                    TreeGroup(key: groupKey(project, "sessions"), title: "Sessions", items: sessionItems),
-                    TreeGroup(key: groupKey(project, "archives"), title: "Archived", items: archiveItems),
-                    TreeGroup(key: groupKey(project, "tasks"), title: "Tasks", items: taskItems),
-                ]
+            if isCollapsed {
+                let openTaskCount = showTasks
+                    ? projectTasks.reduce(0) { $0 + (!$1.status.isClosed && index.activeByTask[$1.id] == nil ? 1 : 0) }
+                    : 0
                 return ProjectSection(
                     project: project,
-                    isCollapsed: false,
-                    counts: [sessionItems.count, archiveItems.count, taskItems.count],
-                    sessionCount: sessionItems.count,
-                    summaryText: "",
-                    groups: groups
+                    isCollapsed: true,
+                    sessions: projectSessions.count, archives: projectArchives.count, tasks: openTaskCount,
+                    groups: []
                 )
             }
-        case .tasks:
-            let filter = model.sidebarFilter
-            let only = filter.projects
-            return model.state.projects.filter { only.isEmpty || only.contains($0.id) }.map { project in
-                let isCollapsed = collapsedProjects.contains(project.id)
-                let matchingTasks = (index.tasksByProject[project.id] ?? []).filter { filter.matches($0) }
-                let looseSessions = (index.sessionsByProject[project.id] ?? []).filter { $0.taskID == nil && !$0.isTerminal }
-                let archives = index.noTasksByProject[project.id] ?? []
 
-                if isCollapsed {
-                    return ProjectSection(
-                        project: project,
-                        isCollapsed: true,
-                        counts: [matchingTasks.count, looseSessions.count + archives.count],
-                        sessionCount: looseSessions.count,
-                        summaryText: Self.collapsedSummary(tasks: matchingTasks.count, sessions: looseSessions.count),
-                        groups: []
-                    )
+            let live = projectSessions
+                .sorted { model.sessionActivitySnapshot($0.id).since > model.sessionActivitySnapshot($1.id).since }
+                .map { record in
+                    let task = record.taskID.flatMap { index.taskByKey["\(record.projectID.uuidString)/\($0)"] }
+                    return TreeItem.session(record, task)
                 }
-
-                let tasks = matchingTasks.sorted { a, b in
-                    if a.status.sortRank != b.status.sortRank { return a.status.sortRank < b.status.sortRank }
-                    return a.updated > b.updated
-                }.map(TreeItem.task)
-                let loose = looseSessions
-                    .sorted { model.sessionActivitySnapshot($0.id).since > model.sessionActivitySnapshot($1.id).since }
-                    .map { TreeItem.session($0, nil) }
-                let archiveItems = archives.map(TreeItem.archive)
-                let groups = [
-                    TreeGroup(key: groupKey(project, "tasks"), title: "Tasks", items: tasks),
-                    TreeGroup(key: groupKey(project, "sessions"), title: "Sessions", items: loose + archiveItems),
-                ]
-                return ProjectSection(
-                    project: project,
-                    isCollapsed: false,
-                    counts: [tasks.count, loose.count + archiveItems.count],
-                    sessionCount: loose.count,
-                    summaryText: "",
-                    groups: groups
-                )
-            }
+            let sessionItems = filtered(live, terms: searchTerms, index: index, firstTabID: firstTabID)
+            let archiveItems = showArchives
+                ? filtered(projectArchives.sorted { $0.updated > $1.updated }.map(TreeItem.archive),
+                           terms: searchTerms, index: index, firstTabID: firstTabID)
+                : []
+            let taskItems = showTasks
+                ? filtered(projectTasks
+                    .filter { !$0.status.isClosed && index.activeByTask[$0.id] == nil }
+                    .sorted { $0.updated > $1.updated }
+                    .map(TreeItem.task),
+                           terms: searchTerms, index: index, firstTabID: firstTabID)
+                : []
+            let groups = [
+                TreeGroup(key: "\(project.id)/sessions", title: "Sessions", items: sessionItems),
+                TreeGroup(key: "\(project.id)/archives", title: "Archived", items: archiveItems),
+                TreeGroup(key: "\(project.id)/tasks", title: "Tasks", items: taskItems),
+            ]
+            return ProjectSection(
+                project: project,
+                isCollapsed: false,
+                sessions: sessionItems.count, archives: archiveItems.count, tasks: taskItems.count,
+                groups: groups
+            )
         }
     }
 
@@ -227,7 +151,7 @@ struct ProjectTree: View {
     }
 
     private func isLiveGroup(_ group: TreeGroup) -> Bool {
-        mode == .agentSessions && group.key.hasSuffix("/sessions")
+        group.key.hasSuffix("/sessions")
     }
 
     private func shownItems(_ group: TreeGroup) -> [TreeItem] {
@@ -236,170 +160,108 @@ struct ProjectTree: View {
         return all ? group.items : Array(group.items.prefix(Self.visibleRows))
     }
 
-    private func visibleKeys(top: TreeGroup?, sections: [ProjectSection]) -> [SidebarItem] {
-        var keys = top.map(shownItems)?.map(\.key) ?? []
+    private func visibleKeys(_ sections: [ProjectSection]) -> [SidebarItem] {
+        var keys: [SidebarItem] = []
         for section in sections where !section.isCollapsed {
             for group in section.groups { keys += shownItems(group).map(\.key) }
         }
         return keys
     }
 
-    var body: some View {
-        let query = search.trimmingCharacters(in: .whitespaces)
-        let searchTerms = mode == .agentSessions && !query.isEmpty
-            ? query.split(whereSeparator: \.isWhitespace).map(String.init)
-            : []
-        let index = buildIndex(searchActive: !searchTerms.isEmpty)
-        let top = topGroup(index: index)
-        let sections = sections(index: index, searchTerms: searchTerms)
-            .filter { mode != .agentSessions || searchTerms.isEmpty || !$0.isEmpty }
-        let currentProjectID = mode == .tasks ? model.currentProject?.id : nil
-        if let searchFocused {
-            sessionSearch(searchFocused, sections: sections)
+    private var selectedProjectID: UUID? {
+        switch selection {
+        case nil:
+            return model.currentProject?.id
+        case .session(let id):
+            guard !searching, let projectID = model.record(id)?.projectID,
+                  model.collapsedProjectIDs.contains(projectID) else { return nil }
+            return projectID
+        default:
+            return nil
         }
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                if let top, !top.items.isEmpty {
-                    group(top, indent: 0, activeByTask: index.activeByTask)
-                }
-                ForEach(sections) { section in
-                    let project = section.project
-                    let isCollapsed = section.isCollapsed
-                    ProjectTreeRow(project: project, collapsed: isCollapsed,
-                                   summary: section.summaryText,
-                                   sessionCount: mode == .agentSessions ? section.sessionCount : nil,
-                                   current: currentProjectID == project.id,
-                                   toggle: { model.toggleProjectCollapsed(project.id) })
-                        .padding(.top, mode == .agentSessions ? 12 : 0)
-                        .accessibilityValue(section.counts.map(String.init).joined(separator: ", "))
-                    if !isCollapsed {
-                        if section.isEmpty {
-                            Text(emptyText)
-                                .foregroundStyle(.tertiary)
-                                .padding(.leading, 30)
-                                .frame(height: 26)
-                        }
-                        ForEach(section.groups, id: \.key) { group($0, indent: 1, activeByTask: index.activeByTask) }
+    }
+
+    var body: some View {
+        let searchTerms = search.split(whereSeparator: \.isWhitespace).map(String.init)
+        let index = buildIndex(searchActive: !searchTerms.isEmpty)
+        let sections = sections(index: index, searchTerms: searchTerms)
+            .filter { searchTerms.isEmpty || !$0.isEmpty }
+        let currentProjectID = selectedProjectID
+        SidebarContent(listFocus: $focused) {
+            sessionSearch(sections: sections)
+        } rows: {
+            ForEach(sections) { section in
+                let project = section.project
+                SidebarProjectRow(project: project, selected: currentProjectID == project.id,
+                                  mode: .workspace(collapsed: section.isCollapsed), sessions: section.sessions)
+                    .accessibilityValue("\(section.sessions) sessions, \(section.archives) archives, \(section.tasks) tasks")
+                if !section.isCollapsed {
+                    if section.isEmpty {
+                        Text(searching ? "Nothing matches" : "No sessions or tasks")
+                            .foregroundStyle(.tertiary)
+                            .padding(.leading, Self.levelIndent + 10)
+                            .frame(height: 26)
                     }
-                }
-                if sections.isEmpty && mode == .agentSessions && searching {
-                    Text("No matching sessions or tasks").foregroundStyle(.secondary).padding(12)
-                } else if model.state.projects.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("No Projects").font(.headline)
-                        Text("Add a project folder or drag one here from Finder.").font(.callout).foregroundStyle(.secondary)
-                        Button("Add Project…") { ProjectPicker.present(model) }
-                    }
-                    .padding(12)
+                    ForEach(section.groups, id: \.key) { group($0, activeByTask: index.activeByTask) }
                 }
             }
-            .padding(.horizontal, mode == .agentSessions ? 12 : 8)
-            .padding(.bottom, 8)
+            if sections.isEmpty && searching {
+                Text("No matching sessions or tasks").foregroundStyle(.secondary).padding(12)
+            } else if model.state.projects.isEmpty {
+                EmptyProjects()
+            }
         }
-        .focusable()
-        .focused($focused)
-        .focusEffectDisabled()
-        .onKeyPress(.downArrow) { move(1, in: visibleKeys(top: top, sections: sections)) }
-        .onKeyPress(.upArrow) { move(-1, in: visibleKeys(top: top, sections: sections)) }
+        .onKeyPress(.downArrow) { focused ? move(1, in: visibleKeys(sections)) : .ignored }
+        .onKeyPress(.upArrow) { focused ? move(-1, in: visibleKeys(sections)) : .ignored }
         .onKeyPress(.return) {
-            guard let selection else { return .ignored }
+            guard focused, let selection else { return .ignored }
             open(selection)
             return .handled
         }
         .modifier(FolderDropModifier())
-        .onAppear {
-            if mode == .agentSessions, let id = model.focusedSessionID { selection = .session(id) }
-            if mode == .tasks, let id = model.selectedTaskID { selection = .task(id) }
-        }
-        .onChange(of: model.selectedTaskID) { _, id in
-            if mode == .tasks, let id, selection != .task(id) { selection = .task(id) }
-        }
-        .onChange(of: model.focusedSessionID) { _, id in
-            guard let id else {
-                if mode == .agentSessions { selection = nil }
-                return
-            }
-            guard selection != .session(id) else { return }
-            if mode == .tasks, let record = model.record(id), let task = model.task(for: record),
-               !model.attentionSessions.contains(where: { $0.id == id }) {
-                selection = .task(task.id)
-            } else {
-                selection = .session(id)
-            }
+        .onChange(of: model.focusedSessionID, initial: true) { _, id in
+            selection = id.map(SidebarItem.session)
         }
     }
 
-    private func sessionSearch(_ focus: FocusState<Bool>.Binding, sections: [ProjectSection]) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField("Find session", text: $search)
-                .textFieldStyle(.plain)
-                .focused(focus)
-                .onSubmit {
-                    let keys = visibleKeys(top: nil, sections: sections)
-                    if let key = keys.first(where: { if case .session = $0 { true } else { false } }) ?? keys.first {
-                        search = ""
-                        focus.wrappedValue = false
-                        open(key)
-                    }
-                }
-                .onKeyPress(.downArrow) {
-                    guard let key = visibleKeys(top: nil, sections: sections).first else { return .ignored }
-                    focused = true
-                    select(key, byMouse: false)
-                    return .handled
-                }
-                .onExitCommand {
-                    search = ""
-                    focus.wrappedValue = false
-                    if let id = model.focusedSessionID { model.focus(id) }
-                }
-            if search.isEmpty {
-                Text(AppShortcuts.findSession.display).font(.caption).foregroundStyle(ArtelTheme.muted)
-                    .padding(.horizontal, 5).padding(.vertical, 2)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(ArtelTheme.hairlineStrong))
-            } else {
-                Button { search = "" } label: { Label("Clear Search", systemImage: "xmark.circle.fill") }
-                    .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
+    private func sessionSearch(sections: [ProjectSection]) -> some View {
+        SidebarSearchField(placeholder: "Find session", text: $search, focus: searchFocused,
+                           shortcut: AppShortcuts.findSession.display) {
+            searchFocused.wrappedValue = false
+            if let id = model.focusedSessionID { model.focus(id) }
+        }
+        .onSubmit {
+            let keys = visibleKeys(sections)
+            if let key = keys.first(where: { if case .session = $0 { true } else { false } }) ?? keys.first {
+                search = ""
+                searchFocused.wrappedValue = false
+                open(key)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 34)
-        .background(RoundedRectangle(cornerRadius: 7).fill(focus.wrappedValue ? ArtelTheme.selection : ArtelTheme.hover))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(focus.wrappedValue ? ArtelTheme.accent : .clear))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-    }
-
-    private var emptyText: String {
-        switch mode {
-        case .agentSessions: searching ? "Nothing matches" : "No sessions or tasks"
-        case .tasks: searching ? "No tasks match the filters" : "No tasks"
+        .onKeyPress(.downArrow) {
+            guard let key = visibleKeys(sections).first else { return .ignored }
+            focused = true
+            select(key, byMouse: false)
+            return .handled
         }
     }
 
-    private static func collapsedSummary(tasks: Int, sessions: Int) -> String {
-        var parts: [String] = []
-        if tasks > 0 { parts.append("\(tasks) \(tasks == 1 ? "task" : "tasks")") }
-        if sessions > 0 { parts.append("\(sessions) \(sessions == 1 ? "session" : "sessions")") }
-        return parts.joined(separator: " · ")
-    }
-
-    @ViewBuilder private func group(_ group: TreeGroup, indent: Int, activeByTask: [String: SessionRecord]) -> some View {
+    @ViewBuilder private func group(_ group: TreeGroup, activeByTask: [String: SessionRecord]) -> some View {
         if !group.items.isEmpty {
             let collapsedNow = isCollapsed(group)
             let live = isLiveGroup(group)
+            let inset = Self.levelIndent * (live ? 1 : 2)
             if !live {
                 GroupHeader(title: group.title, count: group.items.count, collapsed: collapsedNow,
-                            leading: mode == .agentSessions || indent == 0 ? 0 : 12,
+                            leading: Self.levelIndent + 12,
                             toggle: { model.toggleGroupCollapsed(group.key) })
             }
             if !collapsedNow {
                 ForEach(shownItems(group)) { item in
                     TreeItemRow(item: item, selected: selection == item.key,
-                                leading: mode == .agentSessions ? 10 : (indent == 0 ? 28 : 40), compactSidebar: mode == .agentSessions,
                                 activeByTask: activeByTask,
                                 select: { select(item.key, byMouse: true) }, open: { open(item.key) })
+                        .padding(.leading, inset)
                 }
                 if !live && group.items.count > Self.visibleRows && !searching {
                     let all = showingAll.contains(group.key)
@@ -408,7 +270,7 @@ struct ProjectTree: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, indent == 0 ? 52 : 64)
+                    .padding(.leading, inset + 34)
                     .frame(height: 26)
                 }
             }
@@ -500,121 +362,151 @@ private struct GroupHeader: View {
     }
 }
 
-struct ProjectFolderIcon: View {
-    let project: Project
-    var filled = true
+private struct EmptyProjects: View {
+    @Environment(AppModel.self) private var model
+    var showAddButton = true
 
     var body: some View {
-        Group {
-            if let icon = project.icon {
-                Text(icon).font(.system(size: 14))
-            } else {
-                Image(systemName: filled ? "folder.fill" : "folder")
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(ProjectPalette.color(project.colorIndex))
+        VStack(alignment: .leading, spacing: 6) {
+            Text("No Projects").font(.headline)
+            Text("Add a project folder or drag one here from Finder.").font(.callout).foregroundStyle(.secondary)
+            if showAddButton {
+                Button("Add Project…") { ProjectPicker.present(model) }
             }
         }
-        .frame(width: 18)
+        .padding(12)
     }
 }
 
-private struct ProjectTreeRow: View {
+private struct SidebarProjectRow: View {
+    enum Mode: Equatable {
+        case workspace(collapsed: Bool)
+        case projects
+        case tasks
+    }
+
     @Environment(AppModel.self) private var model
     let project: Project
-    let collapsed: Bool
-    let summary: String
-    let sessionCount: Int?
-    let current: Bool
-    let toggle: () -> Void
-    @State private var hovering = false
+    let selected: Bool
+    let mode: Mode
+    var tasks = 0
+    var sessions = 0
 
     var body: some View {
-        HStack(spacing: 6) {
-            if sessionCount != nil {
-                Button {
-                    model.selectCurrentProject(project.id)
-                    toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: !hovering ? (collapsed ? "folder.fill" : "folder")
-                              : (collapsed ? "chevron.right" : "chevron.down"))
-                            .font(.system(size: !hovering ? 13 : 10))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 16, height: 24)
-                        Text(project.name).lineLimit(1).fontWeight(.semibold)
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.leading, 9)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(collapsed ? "Expand" : "Collapse")
-                trailingActions
-            } else {
-                Button(action: toggle) {
-                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 16, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(collapsed ? "Expand" : "Collapse")
+        SidebarRow(selected: selected) { hovering in
+            Button(action: select) {
                 HStack(spacing: 6) {
-                    ProjectFolderIcon(project: project, filled: !collapsed)
+                    folderIcon(hovering: hovering)
                     Text(project.name).lineLimit(1)
-                    if collapsed && !summary.isEmpty {
-                        Text(summary).foregroundStyle(.secondary).lineLimit(1)
-                    }
                     Spacer(minLength: 4)
+                    if mode == .projects {
+                        if model.artelDirty.contains(project.id) {
+                            Image(systemName: "arrow.up.doc").foregroundStyle(.orange)
+                                .help("There are uncommitted changes in .artel/")
+                        }
+                        summary
+                    }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .frame(minHeight: 30)
                 .contentShape(Rectangle())
-                .onTapGesture { model.selectCurrentProject(project.id) }
-                .simultaneousGesture(TapGesture(count: 2).onEnded { toggle() })
-                trailingActions
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityLabel(accessibilityTitle)
+            if mode != .projects {
+                if model.artelDirty.contains(project.id) {
+                    Button { model.requestCommit(projectID: project.id) } label: {
+                        Label("Commit .artel", systemImage: "arrow.up.doc").foregroundStyle(.orange)
+                    }
+                    .buttonStyle(IconButtonStyle(size: 22))
+                    .help("Uncommitted changes in .artel/. Commit them (⌥⌘S)")
+                }
+                ZStack(alignment: .trailing) {
+                    summary.opacity(hovering ? 0 : 1)
+                    newItemButton
+                        .buttonStyle(IconButtonStyle(size: 22))
+                        .opacity(hovering ? 1 : 0)
+                        .allowsHitTesting(hovering)
+                }
             }
         }
-        .padding(.leading, sessionCount == nil ? 6 : 0)
-        .padding(.trailing, sessionCount == nil ? 6 : 9)
-        .frame(height: sessionCount == nil ? 30 : 34)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(current && sessionCount == nil ? Islands.selection : hovering ? Islands.hover : .clear))
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .help(project.path)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAction(named: collapsed ? "Expand" : "Collapse", toggle)
+        .help(mode == .tasks ? "\(project.path) · Click to filter board (⌘-click to multi-select)" : project.path)
         .contextMenu {
-            Button(collapsed ? "Expand" : "Collapse", action: toggle)
-            Divider()
+            if case .workspace(let collapsed) = mode {
+                Button(collapsed ? "Expand" : "Collapse") { model.toggleProjectCollapsed(project.id) }
+                Divider()
+            }
             ProjectMenu(project: project)
         }
     }
 
-    @ViewBuilder private var trailingActions: some View {
-        if model.artelDirty.contains(project.id) {
-            Button { model.requestCommit(projectID: project.id) } label: {
-                Label("Commit .artel", systemImage: "arrow.up.doc").foregroundStyle(.orange)
+    private func folderIcon(hovering: Bool) -> some View {
+        let filled: Bool
+        let showChevron: Bool
+        switch mode {
+        case .workspace(let collapsed):
+            filled = collapsed
+            showChevron = hovering
+        case .projects, .tasks:
+            filled = selected
+            showChevron = false
+        }
+        return Image(systemName: showChevron ? (filled ? "chevron.right" : "chevron.down")
+                                             : (filled ? "folder.fill" : "folder"))
+            .font(.system(size: showChevron ? 10 : 13))
+            .foregroundStyle(.secondary)
+            .frame(width: 16, height: 24)
+    }
+
+    @ViewBuilder private var newItemButton: some View {
+        switch mode {
+        case .workspace:
+            Button { model.newSessionRequest = NewSessionRequest(projectID: project.id) } label: {
+                Label("New Session", systemImage: "plus")
             }
-            .buttonStyle(IconButtonStyle(size: 22))
-            .help("There are uncommitted changes in .artel/. Commit them (⌥⌘S)")
+            .disabled(!model.isReady)
+            .help("New session in \(project.name)")
+        case .tasks:
+            Button { model.requestNewTask(projectID: project.id) } label: {
+                Label("New Task", systemImage: "plus")
+            }
+            .help("New task in \(project.name)")
+        case .projects:
+            EmptyView()
         }
-        Button { model.newSessionRequest = NewSessionRequest(projectID: project.id) } label: {
-            Label("New Session", systemImage: "plus")
+    }
+
+    private var accessibilityTitle: String {
+        switch mode {
+        case .workspace(let collapsed): "\(collapsed ? "Expand" : "Collapse") \(project.name)"
+        case .projects: "\(project.name), open tasks: \(tasks), sessions: \(sessions)"
+        case .tasks: "\(project.name), open tasks: \(tasks)"
         }
-        .buttonStyle(IconButtonStyle(size: 22))
-        .help("New session in \(project.name)")
-        .opacity(hovering ? 1 : 0)
-        .overlay {
-            if !hovering, let sessionCount {
-                Text(String(sessionCount)).font(.caption.monospacedDigit()).foregroundStyle(ArtelTheme.muted)
-                    .allowsHitTesting(false)
+    }
+
+    private func select() {
+        switch mode {
+        case .workspace:
+            model.selectCurrentProject(project.id)
+            model.toggleProjectCollapsed(project.id)
+        case .projects:
+            model.selectCurrentProject(project.id)
+        case .tasks:
+            if NSEvent.modifierFlags.contains(.command) {
+                model.taskFilter.projects.formSymmetricDifference([project.id])
+            } else if model.taskFilter.projects == [project.id] {
+                model.taskFilter.projects.removeAll()
+            } else {
+                model.taskFilter.projects = [project.id]
             }
         }
-        .disabled(!model.isReady)
+    }
+
+    private var summary: some View {
+        var parts: [String] = []
+        if tasks > 0 { parts.append("\(tasks) \(tasks == 1 ? "task" : "tasks")") }
+        if sessions > 0 { parts.append("\(sessions) \(sessions == 1 ? "session" : "sessions")") }
+        return Text(parts.joined(separator: " · ")).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
     }
 }
 
@@ -623,9 +515,12 @@ struct ProjectMenu: View {
     let project: Project
 
     var body: some View {
+        Button("New Task…") { model.requestNewTask(projectID: project.id) }
         Button("New Session…") { model.newSessionRequest = NewSessionRequest(projectID: project.id) }
         Button("New Terminal") { model.startTerminal(project: project) }
-        Button("Commit Tasks (.artel)…") { model.requestCommit(projectID: project.id) }
+        if model.isGitRepository(project) && project.storeArtelInGit {
+            Button("Commit Tasks (.artel)…") { model.requestCommit(projectID: project.id) }
+        }
         Button("Project Settings…") { model.projectSettingsID = project.id }
         Button("Documentation…") { model.openProjectDocs(project.id, path: nil) }
         Button("Open in Code Editor") { model.openInEditor(projectID: project.id, root: project.url) }
@@ -639,19 +534,16 @@ private struct TreeItemRow: View {
     @Environment(AppModel.self) private var model
     let item: TreeItem
     let selected: Bool
-    var leading: CGFloat = 40
-    var compactSidebar = false
     let activeByTask: [String: SessionRecord]
     let select: () -> Void
     let open: () -> Void
-    @State private var hovering = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            icon.frame(width: 16)
+        SidebarRow(selected: selected) { hovering in
+            icon.frame(width: 18)
             title
-                .fontWeight(compactSidebar && selected ? .semibold : .regular)
-                .foregroundStyle(compactSidebar && !selected ? Color.primary.opacity(0.78) : .primary)
+                .fontWeight(selected ? .semibold : .regular)
+                .foregroundStyle(selected ? .primary : Color.primary.opacity(0.78))
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 6)
@@ -670,13 +562,6 @@ private struct TreeItemRow: View {
                 }
             }
         }
-        .padding(.leading, leading)
-        .padding(.trailing, compactSidebar ? 10 : 6)
-        .frame(height: compactSidebar ? 33 : 28)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(selected ? Islands.selection : hovering ? Islands.hover : .clear))
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
         .onTapGesture(perform: select)
         .simultaneousGesture(TapGesture(count: 2).onEnded { open() })
         .contextMenu { SidebarItemMenu(item: item.key) }
@@ -689,9 +574,9 @@ private struct TreeItemRow: View {
 
     private var title: Text {
         switch item {
-        case .session(_, let t?) where compactSidebar:
+        case .session(_, let t?):
             Text(t.title)
-        case .task(let t), .session(_, let t?):
+        case .task(let t):
             Text("\(Text(t.taskID).foregroundStyle(.secondary)) \(t.title)")
         case .session(let r, nil):
             Text(r.name)
@@ -792,70 +677,217 @@ struct CompactSince: View {
     }
 }
 
+private extension AppModel {
+    var openTaskCountsByProject: [UUID: Int] {
+        tasks.reduce(into: [UUID: Int]()) { counts, task in
+            if !task.status.isClosed { counts[task.projectID, default: 0] += 1 }
+        }
+    }
+}
+
+struct TasksSidebar: View {
+    @Environment(AppModel.self) private var model
+    @State private var showingAllArchives = false
+
+    private static let archivePreviewLimit = 6
+
+    var body: some View {
+        let projects = model.state.projects
+        let projectsByID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let taskByKey = Dictionary(model.tasks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let openByProject = model.openTaskCountsByProject
+        let waiting = model.attentionSessions
+        let liveNoTaskIDs = model.liveNoTaskSessionIDs
+        let filter = model.taskFilter
+        let query = filter.search.trimmingCharacters(in: .whitespaces)
+        let looseSessions = model.state.sessions.filter { session in
+            !session.isTerminal
+                && session.taskID == nil
+                && (filter.projects.isEmpty || filter.projects.contains(session.projectID))
+                && (query.isEmpty || session.name.localizedCaseInsensitiveContains(query))
+        }.sorted { $0.createdAt > $1.createdAt }
+        let archives = model.noTasks.filter { archive in
+            projectsByID[archive.projectID] != nil
+                && (filter.projects.isEmpty || filter.projects.contains(archive.projectID))
+                && !archive.sessions.contains(where: { liveNoTaskIDs.contains($0) })
+                && (query.isEmpty
+                    || archive.title.localizedCaseInsensitiveContains(query)
+                    || archive.body.localizedCaseInsensitiveContains(query))
+        }.sorted { $0.updated > $1.updated }
+
+        if !waiting.isEmpty {
+            SidebarSectionHeader(title: "Waiting for You", count: waiting.count)
+            ForEach(waiting) { record in
+                let task = record.taskID.flatMap { taskByKey["\(record.projectID.uuidString)/\($0)"] }
+                TasksSidebarSessionRow(
+                    record: record,
+                    task: task,
+                    project: projectsByID[record.projectID]
+                )
+            }
+        }
+
+        if !projects.isEmpty {
+            SidebarSectionHeader(title: "Projects", count: projects.count)
+            AllProjectsFilterRow(
+                selected: filter.projects.isEmpty,
+                openCount: projects.reduce(0) { $0 + openByProject[$1.id, default: 0] },
+                select: { model.taskFilter.projects.removeAll() }
+            )
+            ForEach(projects) { project in
+                SidebarProjectRow(project: project, selected: filter.projects.contains(project.id),
+                                  mode: .tasks, tasks: openByProject[project.id, default: 0])
+            }
+        } else {
+            EmptyProjects().buttonStyle(WindowButtonStyle())
+        }
+
+        if !looseSessions.isEmpty {
+            SidebarSectionHeader(title: "Unassigned Sessions", count: looseSessions.count)
+            ForEach(looseSessions) { record in
+                TasksSidebarSessionRow(
+                    record: record,
+                    task: nil,
+                    project: projectsByID[record.projectID]
+                )
+            }
+        }
+
+        if !archives.isEmpty {
+            let collapsed = model.collapsedGroupKeys.contains("tasks:archives") && query.isEmpty
+            GroupHeader(
+                title: "Archived Sessions",
+                count: archives.count,
+                collapsed: collapsed,
+                leading: 8,
+                toggle: { model.toggleGroupCollapsed("tasks:archives") }
+            )
+            .padding(.top, 6)
+            if !collapsed {
+                let shown = showingAllArchives || !query.isEmpty
+                    ? archives
+                    : Array(archives.prefix(Self.archivePreviewLimit))
+                ForEach(shown) { archive in
+                    TasksSidebarArchiveRow(
+                        archive: archive,
+                        project: projectsByID[archive.projectID]
+                    )
+                }
+                if archives.count > Self.archivePreviewLimit && query.isEmpty {
+                    Button(showingAllArchives ? "Show less" : "Show all \(archives.count)…") {
+                        showingAllArchives.toggle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 30)
+                    .frame(height: 24)
+                }
+            }
+        }
+    }
+}
+
+private struct AllProjectsFilterRow: View {
+    let selected: Bool
+    let openCount: Int
+    let select: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            SidebarRow(selected: selected) { _ in
+                Image(systemName: "tray.2")
+                    .font(.system(size: 12))
+                    .foregroundStyle(selected ? ArtelTheme.accent : .secondary)
+                    .frame(width: 18)
+                Text("All Projects").lineLimit(1)
+                Spacer(minLength: 6)
+                if openCount > 0 {
+                    Text("\(openCount)").monospacedDigit().foregroundStyle(.secondary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct TasksSidebarSessionRow: View {
+    @Environment(AppModel.self) private var model
+    let record: SessionRecord
+    let task: ArtelTask?
+    let project: Project?
+
+    var body: some View {
+        let snap = model.sessionActivitySnapshot(record.id)
+        let title = task.map { "\($0.taskID) \($0.title)" } ?? record.name
+        Button { model.focus(record.id) } label: {
+            SidebarRow(selected: false) { _ in
+                Image(systemName: snap.activity.workspaceSymbol)
+                    .font(.system(size: 12))
+                    .foregroundStyle(snap.activity.color)
+                    .frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title).lineLimit(1).truncationMode(.tail)
+                    if let project {
+                        Text(project.name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                .padding(.vertical, 5)
+                Spacer(minLength: 4)
+                CompactSince(date: snap.since).font(.caption).foregroundStyle(ArtelTheme.muted).monospacedDigit()
+            }
+        }
+        .buttonStyle(.plain)
+        .help("\(title) · \(snap.activity.title). Click to open in Workspace")
+        .contextMenu { SessionMenu(record: record) }
+    }
+}
+
+private struct TasksSidebarArchiveRow: View {
+    @Environment(AppModel.self) private var model
+    let archive: ArtelTask
+    let project: Project?
+
+    var body: some View {
+        Button { model.openNoTask(archive.id) } label: {
+            SidebarRow(selected: false) { _ in
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(archive.title).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    if let project {
+                        Text(project.name).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                }
+                .padding(.vertical, 5)
+                Spacer(minLength: 4)
+                CompactSince(date: archive.updated).font(.caption).foregroundStyle(ArtelTheme.muted).monospacedDigit()
+            }
+        }
+        .buttonStyle(.plain)
+        .help("Archived session · Click to view summary and logs, or add to board")
+        .contextMenu { SidebarItemMenu(item: .archive(archive.id)) }
+    }
+}
+
 struct ProjectsList: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 1) {
-                ForEach(model.state.projects) { project in
-                    ProjectListRow(project: project, selected: model.docsProjectID == project.id)
-                }
-                if model.state.projects.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("No Projects").font(.headline)
-                        Text("Add a project folder or drag one here from Finder.").font(.callout).foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
+        let open = model.openTaskCountsByProject
+        let sessions = model.state.sessions.reduce(into: [UUID: Int]()) { counts, session in
+            counts[session.projectID, default: 0] += 1
         }
-        .modifier(FolderDropModifier())
-    }
-}
-
-private struct ProjectListRow: View {
-    @Environment(AppModel.self) private var model
-    let project: Project
-    let selected: Bool
-    @State private var hovering = false
-
-    var body: some View {
-        let open = model.tasks.filter { $0.projectID == project.id && !$0.status.isClosed }.count
-        let sessions = model.sessions(of: project).count
-        HStack(spacing: 6) {
-            ProjectFolderIcon(project: project, filled: selected)
-            Text(project.name).lineLimit(1)
-            Spacer(minLength: 6)
-            if model.artelDirty.contains(project.id) {
-                Image(systemName: "arrow.up.doc").foregroundStyle(.orange)
-                    .help("There are uncommitted changes in .artel/")
-            }
-            Text(summary(tasks: open, sessions: sessions))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+        ForEach(model.state.projects) { project in
+            SidebarProjectRow(project: project, selected: model.docsProjectID == project.id,
+                              mode: .projects, tasks: open[project.id, default: 0],
+                              sessions: sessions[project.id, default: 0])
         }
-        .padding(.horizontal, 8)
-        .frame(height: 30)
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-            .fill(selected ? Islands.selection : hovering ? Islands.hover : .clear))
-        .contentShape(Rectangle())
-        .onHover { hovering = $0 }
-        .onTapGesture { model.selectCurrentProject(project.id) }
-        .help(project.path)
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityLabel("\(project.name), open tasks: \(open), sessions: \(sessions)")
-        .contextMenu { ProjectMenu(project: project) }
-    }
-
-    private func summary(tasks: Int, sessions: Int) -> String {
-        var parts: [String] = []
-        if tasks > 0 { parts.append("\(tasks) \(tasks == 1 ? "task" : "tasks")") }
-        if sessions > 0 { parts.append("\(sessions) \(sessions == 1 ? "session" : "sessions")") }
-        return parts.joined(separator: " · ")
+        if model.state.projects.isEmpty {
+            EmptyProjects(showAddButton: false)
+        }
     }
 }

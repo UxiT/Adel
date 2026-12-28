@@ -6,18 +6,38 @@ import Testing
     let a = Project(name: "a", path: "/tmp/a", defaultModel: "opus")
     let b = Project(name: "b", path: "/tmp/b", defaultModel: "sonnet", taskPrefix: "B")
 
-    @Test func startsWithProjectDefaults() {
-        let d = TaskDraft(project: a, title: "  ", body: "тело")
-        #expect(d.projectID == a.id)
-        #expect(d.model == "opus" && d.body == "тело")
-        #expect(!d.canCreate)
+    @Test func startsWithProjectDefaultsAndDerivesTitleFromBody() {
+        let empty = TaskDraft(project: a, title: "  ", body: "  \n ")
+        #expect(empty.projectID == a.id)
+        #expect(empty.model == "opus")
+        #expect(!empty.canCreate)
+
+        let bodyOnly = TaskDraft(project: a, title: "  ", body: "\nFix context meter\nDetails here")
+        #expect(bodyOnly.canCreate)
+        #expect(bodyOnly.effectiveTitle == "Fix context meter")
     }
 
-    @Test func titleIsRequiredAndTrimmed() {
-        var d = TaskDraft(project: a)
+    @Test func titleIsTrimmedAndPreferredOverBody() {
+        var d = TaskDraft(project: a, body: "First line")
         d.title = "  Форма логина \n"
         #expect(d.canCreate)
         #expect(d.trimmedTitle == "Форма логина")
+        #expect(d.effectiveTitle == "Форма логина")
+    }
+
+    @Test func stagedAttachmentsAreCopiedOnCreate() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("artel-stage-\(UUID().uuidString.prefix(8))")
+        let staged = root.appendingPathComponent("staged/attachments", isDirectory: true)
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data([1, 2, 3]).write(to: staged.appendingPathComponent("bug.png"))
+
+        let project = Project(name: "p", path: root.path)
+        let draft = TaskDraft(project: project, body: "Fix layout\n![bug.png](attachments/bug.png)",
+                              stagedAttachmentsDir: staged)
+        let task = try TaskStore.create(draft, project: project, existing: [])
+        #expect(task.title == "Fix layout")
+        #expect(FileManager.default.fileExists(atPath: task.attachmentsDir.appendingPathComponent("bug.png").path))
     }
 
     @Test func switchingProjectFollowsDefaultsUnlessChanged() {

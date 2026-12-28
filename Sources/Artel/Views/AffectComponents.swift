@@ -19,8 +19,8 @@ struct UsageMeterBar: View {
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(ArtelTheme.hairlineStrong.opacity(0.6))
-                Capsule()
+                Rectangle().fill(ArtelTheme.hairlineStrong.opacity(0.6))
+                Rectangle()
                     .fill(resolvedTint)
                     .frame(width: max(clamped > 0 ? height : 0, geo.size.width * clamped / 100))
             }
@@ -78,7 +78,7 @@ struct ContextMeterBadge: View {
         .buttonStyle(.plain)
         .fixedSize()
         .help("Context window: \(usage.formattedCompact)")
-        .popover(isPresented: $showPopover, arrowEdge: .top) {
+        .adelPopover(isPresented: $showPopover, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("Context Window")
@@ -107,8 +107,8 @@ struct ContextMeterBadge: View {
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(ArtelTheme.amber.opacity(0.10)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(ArtelTheme.amber.opacity(0.28), lineWidth: 1))
+                    .background(ArtelTheme.amber.opacity(0.10))
+                    .hairlineBorder(ArtelTheme.amber.opacity(0.28))
                 }
             }
             .padding(12)
@@ -151,8 +151,8 @@ struct RiskBadge: View {
             .foregroundStyle(color)
             .padding(.horizontal, 5.5)
             .padding(.vertical, 2)
-            .background(RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.12)))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(color.opacity(0.32), lineWidth: 1))
+            .background(color.opacity(0.12))
+            .hairlineBorder(color.opacity(0.32))
             .fixedSize()
     }
 }
@@ -194,7 +194,7 @@ struct ChangeSummaryCard: View {
                         .foregroundStyle(ArtelTheme.accent)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(Capsule().fill(ArtelTheme.accent.opacity(0.12)))
+                        .background(ArtelTheme.accent.opacity(0.12))
                         .fixedSize()
                 }
                 Spacer(minLength: 8)
@@ -240,12 +240,12 @@ struct ChangeSummaryCard: View {
                         let width = max(0, geo.size.width - 1)
                         let minimum = min(4, width / 2)
                         HStack(spacing: 1) {
-                            Capsule().fill(ArtelTheme.emerald)
+                            Rectangle().fill(ArtelTheme.emerald)
                                 .frame(width: min(width - minimum, max(minimum, width * addFraction)))
-                            Capsule().fill(ArtelTheme.crimson)
+                            Rectangle().fill(ArtelTheme.crimson)
                         }
                     } else {
-                        Capsule().fill(summary.additions > 0 ? ArtelTheme.emerald
+                        Rectangle().fill(summary.additions > 0 ? ArtelTheme.emerald
                                        : summary.deletions > 0 ? ArtelTheme.crimson : ArtelTheme.hairlineStrong)
                     }
                 }
@@ -262,8 +262,8 @@ struct ChangeSummaryCard: View {
             }
         }
         .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ArtelTheme.surfaceElevated))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(ArtelTheme.hairline, lineWidth: 1))
+        .background(ArtelTheme.surfaceElevated)
+        .hairlineBorder(ArtelTheme.hairline)
     }
 
     private func kindChip(_ label: String, _ color: Color) -> some View {
@@ -272,8 +272,8 @@ struct ChangeSummaryCard: View {
             .foregroundStyle(color)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
-            .background(RoundedRectangle(cornerRadius: 4).fill(color.opacity(0.10)))
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(color.opacity(0.25), lineWidth: 1))
+            .background(color.opacity(0.10))
+            .hairlineBorder(color.opacity(0.25))
             .fixedSize()
     }
 }

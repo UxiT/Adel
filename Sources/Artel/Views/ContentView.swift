@@ -7,9 +7,9 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openSettings) private var openSettings
+    @AppStorage("settings.tab") private var settingsTab = "general"
     @AppStorage("islands.panelVisible") private var panelVisible = true
     @AppStorage("islands.panelWidth") private var panelWidth = 360.0
-    @AppStorage("workspace.sidebarWidth") private var workspaceWidth = 266.0
     @State private var dragWidth: Double?
     @FocusState private var searchFocused: Bool
 
@@ -31,8 +31,11 @@ struct ContentView: View {
         .onChange(of: model.isTaskWindowOpen) { _, open in
             if !open { dismissWindow(id: TaskWindowScene.id) }
         }
+        .onChange(of: model.networkSettingsRequest) { _, _ in
+            settingsTab = "network"
+            openSettings()
+        }
         .onChange(of: model.debugOpenSettings) { _, _ in openSettings() }
-        .onChange(of: model.section) { _, _ in dragWidth = nil }
         .onChange(of: model.focusRequest) { _, request in
             guard request == .search || request == .sessionSearch else { return }
             panelVisible = true
@@ -45,40 +48,58 @@ struct ContentView: View {
 
     private func layout(titleBarHeight: CGFloat, width: CGFloat) -> some View {
         let workspace = model.section == .workspace
-        let stored = workspace ? $workspaceWidth : $panelWidth
-        let range = 234.0...max(234, Double(width) - (workspace ? 540 : 420))
-        let shown = min(max(dragWidth ?? stored.wrappedValue, range.lowerBound), range.upperBound)
-        let barHeight = max(titleBarHeight, 46)
+        let range = 234.0...max(234, Double(width) - 540)
+        let shown = min(max(dragWidth ?? panelWidth, range.lowerBound), range.upperBound)
+        let barHeight = max(titleBarHeight, WindowMetrics.toolbarHeight)
+        let titleInset = panelVisible ? 0 : trafficLightsWidth - WindowMetrics.collapsedSidebarWidth
         return HStack(spacing: 0) {
-            if panelVisible {
-                VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if panelVisible {
                     PanelHeader(visible: $panelVisible)
                         .frame(height: barHeight)
                     ToolPanel(searchFocused: $searchFocused)
+                } else {
+                    SidebarToggle(visible: $panelVisible)
+                        .frame(height: WindowMetrics.collapsedSidebarWidth)
+                    Spacer(minLength: 0)
                 }
-                .frame(width: shown)
-                .background(ArtelTheme.sidebar)
-                .clipped()
-                .overlay(alignment: .trailing) {
-                    Rectangle().fill(ArtelTheme.hairline).frame(width: 1)
-                        .overlay { PanelResizeHandle(width: stored, liveWidth: $dragWidth, current: shown, range: range) }
-                }
-                .zIndex(1)
             }
+            .frame(width: panelVisible ? shown : WindowMetrics.collapsedSidebarWidth)
+            .background(ArtelTheme.sidebar)
+            .clipped()
+            .overlay(alignment: .trailing) {
+                Rectangle().fill(ArtelTheme.hairline).frame(width: 1)
+                    .overlay {
+                        if panelVisible {
+                            PanelResizeHandle(width: $panelWidth, liveWidth: $dragWidth, current: shown, range: range)
+                        }
+                    }
+            }
+            .padding(.top, panelVisible ? 0 : barHeight)
+            .background(workspace ? ArtelTheme.workspace : ArtelTheme.surface)
+            .zIndex(1)
             VStack(spacing: 0) {
                 if workspace {
-                    WorkspaceView(panelVisible: $panelVisible, barHeight: barHeight)
+                    WorkspaceView(barHeight: barHeight, titleInset: titleInset)
                 } else {
                     if !panelVisible {
-                        PanelHeader(visible: $panelVisible).frame(height: barHeight)
+                        Text(model.section.title).font(.headline).lineLimit(1)
+                            .padding(.leading, titleInset)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(height: barHeight)
+                            .background(WindowDragArea())
                     }
-                    SetupBanner()
-                    switch model.section {
-                    case .tasks: TaskBoardView()
-                    case .projects: ProjectsView()
-                    case .agents: AgentsView()
-                    case .workspace: EmptyView()
+                    SetupBanner().buttonStyle(WindowButtonStyle())
+                    Group {
+                        switch model.section {
+                        case .tasks: TaskBoardView()
+                        case .projects: ProjectsView()
+                        case .agents: AgentsView()
+                        case .workspace: EmptyView()
+                        }
                     }
+                    .buttonStyle(WindowButtonStyle())
+                    .tint(ArtelTheme.accent)
                     StatusBar()
                 }
             }
@@ -97,16 +118,16 @@ private struct MainWindowDialogs: ViewModifier {
     func body(content: Content) -> some View {
         @Bindable var model = model
         content
-            .sheet(item: $model.pendingProject) { AddProjectSheet(pending: $0).id($0.id) }
-            .sheet(item: $model.newSessionRequest) { NewSessionSheet(request: $0) }
-            .sheet(item: $model.installRequest) { InstallSheet(request: $0) }
-            .sheet(item: $model.commitRequest) { CommitSheet(request: $0) }
-            .sheet(item: $model.pendingAgentTrust) { AgentTrustSheet(request: $0) }
-            .sheet(item: Binding(
+            .adelSheet(item: $model.pendingProject) { AddProjectSheet(pending: $0).id($0.id) }
+            .adelSheet(item: $model.newSessionRequest) { NewSessionSheet(request: $0) }
+            .adelSheet(item: $model.installRequest) { InstallSheet(request: $0) }
+            .adelSheet(item: $model.tunnelPasswordRequest) { TunnelPasswordSheet(request: $0) }
+            .adelSheet(item: $model.commitRequest) { CommitSheet(request: $0) }
+            .adelSheet(item: Binding(
             get: { model.projectSettingsID.flatMap { model.project($0) } },
             set: { model.projectSettingsID = $0?.id }
         )) { ProjectSettingsSheet(project: $0) }
-            .sheet(isPresented: Binding(get: { model.newTaskDraft != nil && !(model.newTaskInTaskWindow && model.isTaskWindowOpen) },
+            .adelSheet(isPresented: Binding(get: { model.newTaskDraft != nil && !(model.newTaskInTaskWindow && model.isTaskWindowOpen) },
                                     set: { if !$0 { model.newTaskDraft = nil } })) {
             if let draft = model.newTaskDraft { NewTaskSheet(draft: draft) }
         }
@@ -153,12 +174,28 @@ struct SetupBanner: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
+        let network = model.state.settings.network
+        if !model.isBootstrapping && network.mode == .undecided
+            && network.overrides.isEmpty && network.directAgents.isEmpty {
+            HStack(spacing: 10) {
+                Image(systemName: "network")
+                Text("Choose network access for each agent before launching new sessions or checking limits.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Network Settings…") { model.openNetworkSettings() }
+            }
+            .font(.callout)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(ArtelTheme.selection)
+        }
         if !model.isBootstrapping && !model.isReady {
             VStack(alignment: .leading, spacing: 8) {
                 if model.tmuxPath == nil {
                     row(icon: "terminal", text: "tmux not found. It keeps agent sessions alive between Adel launches.") {
                         if model.brewPath != nil {
                             Button("Install tmux") {
+                                guard model.checkNetwork(for: nil) else { return }
                                 model.installRequest = InstallRequest(title: "Installing tmux", command: "brew install tmux")
                             }
                         } else {
@@ -169,28 +206,34 @@ struct SetupBanner: View {
                 if model.claudePath == nil && model.needsAgent(ClaudeCodeAgent.id) {
                     row(icon: "sparkles", text: "Claude Code (claude) not found.") {
                         Button("Install Claude Code") {
+                            guard model.checkNetwork(for: ClaudeCodeAgent()) else { return }
                             model.installRequest = InstallRequest(
                                 title: "Installing Claude Code",
-                                command: "curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude --version")
+                                command: "curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude --version",
+                                agentID: ClaudeCodeAgent.id)
                         }
                     }
                 }
                 if model.kimiPath == nil && model.needsAgent(KimiCodeAgent.id) {
                     row(icon: "moon.stars", text: "Kimi Code (kimi) not found.") {
                         Button("Install Kimi Code") {
+                            guard model.checkNetwork(for: KimiCodeAgent()) else { return }
                             model.installRequest = InstallRequest(
                                 title: "Installing Kimi Code",
-                                command: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash && kimi --version")
+                                command: "curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash && kimi --version",
+                                agentID: KimiCodeAgent.id)
                         }
                     }
                 }
                 if model.codexPath == nil && model.state.settings.isAgentEnabled(CodexAgent.id) {
                     row(icon: "terminal", text: "Codex CLI (codex) not found.") {
                         Button("Install Codex CLI") {
+                            guard model.checkNetwork(for: CodexAgent()) else { return }
                             model.installRequest = InstallRequest(
                                 title: "Installing Codex CLI",
                                 command: model.brewPath != nil ? "brew install --cask codex && codex --version"
-                                    : "npm install -g @openai/codex && codex --version")
+                                    : "npm install -g @openai/codex && codex --version",
+                                agentID: CodexAgent.id)
                         }
                     }
                 }
@@ -238,7 +281,7 @@ struct StatusBar: View {
                             .fill(waiting > 0 ? ArtelTheme.amber : ArtelTheme.muted.opacity(0.5))
                             .frame(width: 6, height: 6)
                         Text("waiting: \(waiting)")
-                            .foregroundStyle(waiting > 0 ? ArtelTheme.amber : .secondary)
+                            .foregroundStyle(waiting > 0 ? ArtelTheme.amber : ArtelTheme.muted)
                     }
                 }
                 .buttonStyle(.plain)
@@ -253,11 +296,8 @@ struct StatusBar: View {
                     LimitsIndicator().layoutPriority(-1)
                 }
             }
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
-            .background(ArtelTheme.canvas)
+            .monospacedDigit()
+            .windowFooter()
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Status bar")
         }
@@ -269,7 +309,7 @@ struct StatusBar: View {
                 .fill(n > 0 ? activity.color : ArtelTheme.muted.opacity(0.5))
                 .frame(width: 6, height: 6)
             Text("\(title ?? activity.title): \(n)")
-                .foregroundStyle(n > 0 ? .primary : .secondary)
+                .foregroundStyle(n > 0 ? ArtelTheme.controlText : ArtelTheme.muted)
         }
     }
 }
@@ -294,7 +334,7 @@ struct FolderDropModifier: ViewModifier {
             } isTargeted: { targeted = $0 }
             .overlay {
                 if targeted {
-                    RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor, lineWidth: 2).padding(4)
+                    Rectangle().strokeBorder(Color.accentColor, lineWidth: 2).padding(4)
                 }
             }
     }
