@@ -287,17 +287,6 @@ enum DebugScript {
                 + (flags.contains(.shift) ? "⇧" : "") + (flags.contains(.command) ? "⌘" : "")
             log("key \(prefix)\(key) → first responder \(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")")
         }
-        if let point = step["stripClick"] as? [Double], point.count >= 2, let window = model.mainWindow {
-            let types: [NSEvent.EventType] = point.count == 3 ? [.leftMouseDown, .leftMouseDragged, .leftMouseUp] : [.leftMouseDown, .leftMouseUp]
-            for type in types {
-                let x = type == .leftMouseDown || point.count == 2 ? point[0] : point[2]
-                let location = NSPoint(x: x, y: window.frame.height - point[1])
-                if let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                                                  windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
-                    NSApp.postEvent(event, atStart: false)
-                }
-            }
-        }
         if let point = step["rightClick"] as? [Double], point.count == 2, let window = model.mainWindow {
             if menuObserver == nil {
                 menuObserver = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
