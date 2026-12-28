@@ -48,7 +48,7 @@ Approve commands or reply inline. Press `⌘J` to jump to the next agent waiting
 Open **Agents → Agent Board** (`⌥⌘4`) to see which agents are working on each project across all tabs. Click **Review** to jump to a session that needs you.
 
 </td>
-<td><img src="docs/assets/inbox.png" width="100%" alt="The Decision Inbox shows a test command for approval and a question with a quick reply field."></td>
+<td align="center"><a href="docs/assets/inbox.png"><img src="docs/assets/inbox.png" width="100%" alt="The Decision Inbox shows a test command for approval and a question with a quick reply field."></a></td>
 </tr>
 <tr>
 <td valign="middle">
@@ -58,7 +58,7 @@ Open **Agents → Agent Board** (`⌥⌘4`) to see which agents are working on e
 Launch a Markdown task in its own Git worktree. Review the diff and send feedback directly to the agent.
 
 </td>
-<td><img src="docs/assets/tasks.png" width="100%" alt="The task board groups work from two projects into New, In Progress, and Done."></td>
+<td align="center"><a href="docs/assets/tasks.png"><img src="docs/assets/tasks.png" width="100%" alt="The task board groups work from two projects into New, In Progress, and Done. Two tasks in progress have their own Git worktrees."></a></td>
 </tr>
 <tr>
 <td valign="middle">
@@ -68,7 +68,7 @@ Launch a Markdown task in its own Git worktree. Review the diff and send feedbac
 Select a passage and ask an agent to update it. Adel includes the file path and line numbers.
 
 </td>
-<td><img src="docs/assets/docs.png" width="100%" alt="A Markdown page with a Mermaid diagram alongside AGENTS.md and CLAUDE.md in the project sidebar."></td>
+<td align="center"><a href="docs/assets/docs.png"><img src="docs/assets/docs.png" width="100%" alt="A Markdown page with a Mermaid diagram alongside AGENTS.md and CLAUDE.md in the project sidebar."></a></td>
 </tr>
 <tr>
 <td valign="middle">
