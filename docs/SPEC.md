@@ -136,7 +136,7 @@ The first message to the agent is the prompt wrapper from Settings (§6) plus th
 
 ## 4. Interface
 
-Use the text tabs at the top of the sidebar to switch between Workspace, Projects, Tasks and Agents (`⌥⌘1…4`). The active tab is underlined. The sidebar keeps its width as you switch tabs. Each tab shows its own controls and list below the tabs. In Workspace, the tabs sit directly above the session search field. Use `⌃⌘S` to hide or show the sidebar.
+Use the text tabs at the top of the sidebar to switch between Workspace, Projects, Tasks and Agents (`⌥⌘1…4`). The active tab is underlined. The sidebar keeps its width as you switch tabs. Each tab shows its own controls and list below the tabs. In Workspace, the tabs sit directly above the session search field. Click the sidebar button or press `⌃⌘S` to collapse the sidebar to a narrow strip on the left. Click the button on the strip or press `⌃⌘S` again to restore the previous width.
 
 ### 4.1. Overall layout
 

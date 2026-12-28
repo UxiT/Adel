@@ -32,7 +32,7 @@ Use `WindowMetrics` in `WindowStyle.swift` for shared geometry in points and for
 | Element | Reference |
 | --- | --- |
 | Title bar | Minimum 46 pt, 14 pt horizontal inset, 6 pt tool spacing |
-| Sidebar | 360 pt default, 234 pt minimum, 12 pt inset, 8 pt between controls |
+| Sidebar | 360 pt default, 234 pt minimum when expanded, 36 pt collapsed, 12 pt inset, 8 pt between controls |
 | Tabs and pickers | 32 pt high for one line, 13 pt medium text. Inline pickers use the 28 pt action height. |
 | Action buttons | 28 pt regular, 23 pt compact, 6 pt corner radius |
 | Composer headers | 50 pt minimum height, 18 pt inset, 15 pt semibold title |
