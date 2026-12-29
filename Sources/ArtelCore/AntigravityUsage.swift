@@ -8,7 +8,7 @@ public enum AntigravityUsage {
     public static func read(executable: String, environment: [String: String], profile: SeatbeltProfile) throws -> [LimitWindow] {
         try profile.verify()
         try Task.checkCancellation()
-        let command = try profile.restricted([executable, "usage", "--json"], localListener: true)
+        let command = try profile.restricted([executable, "usage", "--json"], agentID: AntigravityAgent.id)
         let result = try Shell.run(command[0], Array(command.dropFirst()), environment: profile.environment(environment),
                                    cwd: "/", timeout: 20, maxOutputBytes: 524_288)
         try Task.checkCancellation()

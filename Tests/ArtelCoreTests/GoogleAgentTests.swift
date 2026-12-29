@@ -65,7 +65,7 @@ import Testing
 
     @Test func quotaSandboxOnlyAllowsProxyOutbound() throws {
         let profile = SeatbeltProfile(port: "8178", exitIP: "203.0.113.2", allowLocalServices: true)
-        let policy = try profile.restricted(["agy", "usage", "--json"], localListener: true)[2]
+        let policy = try profile.restricted(["agy", "usage", "--json"], agentID: AntigravityAgent.id)[2]
         #expect(policy.contains(#"(local tcp "localhost:*")"#))
         #expect(policy.contains(#"(remote tcp "localhost:8178")"#))
         #expect(!policy.contains(#"(remote tcp "localhost:*")"#))

@@ -61,7 +61,7 @@ public struct CodexUsage: Sendable {
         try profile?.verify()
         try Task.checkCancellation()
         let command = [executable, "app-server"]
-        let launch = try profile?.restricted(command) ?? command
+        let launch = try profile?.restricted(command, agentID: CodexAgent.id) ?? command
         let process = Process()
         process.executableURL = URL(fileURLWithPath: launch[0])
         process.arguments = Array(launch.dropFirst())

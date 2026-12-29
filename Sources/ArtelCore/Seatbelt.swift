@@ -150,8 +150,8 @@ public struct AgentNetwork: Codable, Equatable, Sendable {
         guard let profile = try profile(for: agentID, base: base) else { return (command, environment, nil) }
         try profile.verify()
         let hook = AppPaths.socket.resolvingSymlinksInPath().path
-        let agy = (base ?? agentID) == AntigravityAgent.id || command.first.map { ($0 as NSString).lastPathComponent } == "agy"
-        return (try profile.restricted(command, hook: hook, localListener: agy), profile.environment(environment, session: true), profile)
+        let launch = try profile.restricted(command, hook: hook, agentID: base ?? agentID)
+        return (launch, profile.environment(environment, session: true), profile)
     }
 }
 
@@ -239,28 +239,38 @@ public struct SeatbeltProfile: Codable, Equatable, Hashable, Sendable {
         return args + ["--"] + command
     }
 
-    func restricted(_ command: [String], hook: String? = nil, localListener: Bool = false) throws -> [String] {
+    func restricted(_ command: [String], hook: String? = nil, agentID: String? = nil) throws -> [String] {
         try validate()
-        var network = #"(allow network-outbound (remote tcp "localhost:\#(port)"))"#
-        if localListener || (hook != nil && allowLocalServices) {
-            network += """
+        let sessionExecutable = hook == nil ? nil : command.first.map { ($0 as NSString).lastPathComponent }
+        var rules = #"(allow network-outbound (remote tcp "localhost:\#(port)"))"#
+        if agentID == CodexAgent.id || sessionExecutable == "codex" {
+            rules += """
+
+            (allow mach-lookup
+                (global-name "com.apple.cfprefsd.agent")
+                (global-name "com.apple.cfprefsd.daemon"))
+            (allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))
+            """
+        }
+        if agentID == AntigravityAgent.id || sessionExecutable == "agy" || (hook != nil && allowLocalServices) {
+            rules += """
 
             (allow network-bind network-inbound (local tcp "localhost:*"))
             """
         }
         if hook != nil {
-            network += """
+            rules += """
 
             (allow network-outbound (remote unix-socket (literal (param "HOOK"))))
             """
             if allowLocalServices {
-                network += """
+                rules += """
 
                 (allow network-outbound (remote tcp "localhost:*"))
                 """
             }
         }
-        return Self.sandbox(command, network: network, hook: hook)
+        return Self.sandbox(command, network: rules, hook: hook)
     }
 
     public func verify() throws {

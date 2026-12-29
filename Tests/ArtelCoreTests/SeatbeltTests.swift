@@ -149,6 +149,21 @@ import Testing
         #expect(p.environment([:], session: true)["no_proxy"] == "localhost,127.0.0.1,::1")
     }
 
+    @Test func codexCanSynchronizeManagedPreferences() throws {
+        let session = try profile.restricted(["/custom/cli", "--no-daemon"], hook: "/tmp/hook.sock", agentID: CodexAgent.id)
+        let standalone = try profile.restricted(["/opt/bin/codex"], hook: "/tmp/hook.sock")
+        let usage = try profile.restricted(["/custom/cli", "app-server"], agentID: CodexAgent.id)
+        for policy in [session[2], standalone[2], usage[2]] {
+            #expect(policy.contains(#"(global-name "com.apple.cfprefsd.agent")"#))
+            #expect(policy.contains(#"(global-name "com.apple.cfprefsd.daemon")"#))
+            #expect(policy.contains(#"(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))"#))
+            #expect(!policy.contains("localhost:*"))
+            #expect(!policy.contains("user-preference-write"))
+        }
+        #expect(!usage[2].contains("unix-socket"))
+        #expect(try !profile.restricted(["/bin/zsh"], hook: "/tmp/hook.sock")[2].contains("cfprefs"))
+    }
+
     @Test func limitCredentialsTravelOnlyOnStdin() throws {
         for request in [ClaudeUsage.request(ClaudeUsage.usageURL, token: "fake-private-value"),
                         ClaudeUsage.request(ClaudeUsage.profileURL, token: "fake-private-value"),
@@ -175,17 +190,19 @@ import Testing
         let other = try Listener()
         defer { proxy.close(); other.close() }
         let p = SeatbeltProfile(port: proxy.port, exitIP: profile.exitIP)
-        func connect(_ port: String, localListener: Bool = false) throws -> ProcessResult {
+        func connect(_ port: String, agentID: String? = nil) throws -> ProcessResult {
             let command = try p.restricted(["/bin/sh", "-c", #"exec /usr/bin/nc -nz -w 1 127.0.0.1 "$1""#, "probe", port],
-                                           hook: "/private/tmp/adel-test.sock", localListener: localListener)
+                                           hook: "/private/tmp/adel-test.sock", agentID: agentID)
             return try Shell.run(command[0], Array(command.dropFirst()), timeout: 3)
         }
         let allowed = try connect(proxy.port)
         #expect(allowed.ok, "\(allowed.stderr)")
         let denied = try connect(other.port)
         #expect(!denied.ok)
-        let agyDenied = try connect(other.port, localListener: true)
+        let agyDenied = try connect(other.port, agentID: AntigravityAgent.id)
         #expect(!agyDenied.ok)
+        #expect(try connect(proxy.port, agentID: CodexAgent.id).ok)
+        #expect(try !connect(other.port, agentID: CodexAgent.id).ok)
         #expect(!other.hasClient)
     }
 
